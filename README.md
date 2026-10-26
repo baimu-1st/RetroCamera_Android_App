@@ -49,8 +49,21 @@ RetroCamera/
 │  └─ screenshots/              版本留档截图
 ├─ scripts/build-release.ps1    一键构建 → 校验签名 → 打包 → 生成哈希
 ├─ dist/                        构建产物（不入库）
+├─ LICENSE                      MIT 许可证
 └─ build.gradle / settings.gradle / gradle.properties / gradlew
 ```
+
+## 开源协议
+
+本项目以 [MIT 许可证](LICENSE) 发布，版权属于 **baimudakafei** 与 **CheN.exe**。
+
+MIT 允许自由使用、复制、修改、合并、再分发与商用，包括闭源二次开发；唯一义务是在再发布的副本中保留上面的版权声明与许可声明。
+
+二次开发时请注意：
+
+- **签名密钥不入库**。`app/signing/key.properties` 与 `.keystore` 已列入 `.gitignore`，仓库只提供 `key.properties.example`。用不同密钥签名的安装包无法覆盖已有安装，升级前请确认沿用原证书。
+- **不要提交 `local.properties`**，它包含本机 Android SDK 路径。
+- 改动较大时，请同步更新 `docs/requirements/` 中的需求文档与 `README.md`，保持文档与实现一致。
 
 ## 版本控制与上传
 
