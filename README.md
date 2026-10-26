@@ -52,6 +52,25 @@ RetroCamera/
 └─ build.gradle / settings.gradle / gradle.properties / gradlew
 ```
 
+## 版本控制与上传
+
+仓库已初始化，默认分支 `main`，首次提交 `2e42283` 为 v1.1.0 基线。
+
+```bash
+git remote add origin <仓库地址>
+git push -u origin main
+```
+
+**入库范围**：应用源码、Gradle 配置、需求与实测文档、交互参考页、构建脚本、应用图标矢量稿。
+
+**不入库**（见 `.gitignore`）：签名密钥与口令（`app/signing/key.properties`、`*.keystore`）、本机配置（`local.properties`）、构建产物（`dist/`、`app/build/`）、助手工作区（`.workbuddy/`）。
+
+克隆后首次构建需要三步：
+
+1. 复制 `app/signing/key.properties.example` 为 `app/signing/key.properties`，填入密钥路径与口令；把密钥文件放到 `app/signing/` 下
+2. 写 `local.properties` 指定 `sdk.dir`，或设置环境变量 `ANDROID_HOME`
+3. 执行 `.\scripts\build-release.ps1`（加 `-Install` 可顺带覆盖安装到已连接设备）
+
 ## 构建
 
 需要 Java 17、Android SDK 34 和 Android Gradle Plugin 8.2.0。
