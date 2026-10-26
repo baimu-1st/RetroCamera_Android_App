@@ -1,0 +1,33 @@
+# Gradle / Android 构建产物
+.gradle/
+build/
+app/build/
+*.apk
+*.aab
+
+# 本机配置
+local.properties
+*.iml
+.idea/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# 签名密钥与口令：不入库，避免私钥泄露
+app/signing/key.properties
+app/signing/*.keystore
+app/signing/*.jks
+app/signing/*.p12
+
+# 构建产物归档目录
+dist/
+
+# 工具与助手工作区
+.workbuddy/
+.chrome-qa/
+.edge-qa/
+
+# 系统文件
+.DS_Store
+Thumbs.db
+desktop.ini

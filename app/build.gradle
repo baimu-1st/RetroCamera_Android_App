@@ -1,0 +1,52 @@
+plugins { id 'com.android.application' }
+
+// Signing is driven by app/signing/key.properties so that every machine builds
+// with the same certificate. The file itself is not committed; see
+// app/signing/key.properties.example for the expected shape.
+def signingProperties = new Properties()
+def signingPropertiesFile = rootProject.file('app/signing/key.properties')
+if (signingPropertiesFile.exists()) {
+    signingPropertiesFile.withInputStream { signingProperties.load(it) }
+}
+
+android {
+    namespace 'com.retrocamera.app'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.retrocamera.app'
+        minSdk 29
+        targetSdk 34
+        versionCode 31
+        versionName '1.1.0'
+    }
+
+    signingConfigs {
+        if (signingProperties['storeFile']) {
+            debug {
+                storeFile rootProject.file(signingProperties['storeFile'])
+                storePassword signingProperties['storePassword']
+                keyAlias signingProperties['keyAlias']
+                keyPassword signingProperties['keyPassword']
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            // Keep the existing on-device data while distributing a non-debuggable trial build.
+            signingConfig signingConfigs.debug
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+if (!signingProperties['storeFile']) {
+    logger.warn('RetroCamera: app/signing/key.properties is missing, falling back to the default debug keystore. ' +
+            'The resulting APK will not be able to upgrade an installation signed with the project keystore.')
+}

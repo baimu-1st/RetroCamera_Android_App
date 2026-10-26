@@ -1,0 +1,8 @@
+# 复制本文件为 key.properties 并填入实际路径与口令。
+# key.properties 本身不纳入版本控制，见 .gitignore。
+#
+# storeFile 为相对项目根目录的路径；也可填写绝对路径。
+storeFile=app/signing/retro-camera-debug.keystore
+storePassword=android
+keyAlias=androiddebugkey
+keyPassword=android

@@ -1,0 +1,695 @@
+package com.retrocamera.app;
+
+import android.annotation.SuppressLint;
+import android.content.Context;
+import android.graphics.Rect;
+import android.graphics.SurfaceTexture;
+import android.hardware.camera2.CameraAccessException;
+import android.hardware.camera2.CameraCaptureSession;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraDevice;
+import android.hardware.camera2.CameraManager;
+import android.hardware.camera2.CameraMetadata;
+import android.hardware.camera2.CaptureResult;
+import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.TotalCaptureResult;
+import android.hardware.camera2.params.DynamicRangeProfiles;
+import android.hardware.camera2.params.MeteringRectangle;
+import android.hardware.camera2.params.OutputConfiguration;
+import android.media.AudioFormat;
+import android.media.AudioRecord;
+import android.media.AudioManager;
+import android.media.AudioRecordingConfiguration;
+import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
+import android.media.MediaCodecList;
+import android.media.MediaFormat;
+import android.media.MediaRecorder;
+import android.net.Uri;
+import android.os.Handler;
+import android.os.Bundle;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.util.Range;
+import android.util.Rational;
+import android.util.Size;
+import android.view.Surface;
+import android.view.TextureView;
+
+import java.nio.ByteBuffer;
+import java.util.Arrays;
+import java.util.Collections;
+
+final class CaptureEngine {
+    interface Listener { void onError(String message); void onSaved(Uri uri); void onDiscarded(); void onAudioUnavailable(); void onCameraReady(); void onSettingsAdjusted(String message); }
+    private final Context context;
+    private final CameraManager manager;
+    private final TextureView preview;
+    private final AppSettings settings;
+    private final Listener listener;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private CameraDevice camera;
+    private CameraCaptureSession session;
+    private CaptureRequest.Builder request;
+    private Surface previewSurface, encoderSurface;
+    private MirrorEncoderInput mirrorInput;
+    private MediaCodec videoCodec, audioCodec;
+    private AudioRecord audioRecord;
+    private Thread videoThread, audioThread;
+    private volatile boolean running;
+    private RollingSamples samples;
+    private String cameraId;
+    private CameraCharacteristics characteristics;
+    private boolean front, torch;
+    private float zoom = 1f;
+    private float exposureEv;
+    private int appliedExposureIndex;
+    private int observedExposureIndex=Integer.MIN_VALUE;
+    private int observedAeState=-1;
+    private long exposureStepAtMs;
+    private boolean exposureRampScheduled;
+    private int stabilizationResultGeneration=-1;
+    private int stabilizationResultFrames;
+    private Size size = new Size(1920, 1080);
+    private int fps = 30;
+    private int orientationHint;
+    private boolean interrupted;
+    private boolean audioSilenced;
+    private long lastZoomLogMs;
+    // Camera vendors may timestamp encoded frames against either elapsedRealtime or nanoTime.
+    // Choose the matching clock from the first encoded frame so AAC uses the same timebase.
+    private volatile int videoClockMode;
+    private volatile long videoClockOffsetUs;
+    private final CameraCaptureSession.CaptureCallback exposureResults=new CameraCaptureSession.CaptureCallback() {
+        @Override public void onCaptureCompleted(CameraCaptureSession source,CaptureRequest captureRequest,TotalCaptureResult result) {
+            if(source!=session) return;
+            if(stabilizationResultGeneration!=sessionGeneration) {
+                stabilizationResultFrames++;
+                Integer actual=result.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE);
+                int wanted=stabilizationMode();
+                if(actual!=null && (actual==wanted || stabilizationResultFrames>=30)) {
+                    stabilizationResultGeneration=sessionGeneration;
+                    RcLog.i("stabilization","requested="+wanted+" actual="+actual+" size="+size+" fps="+fps);
+                    RcLog.i("image","tone="+result.get(CaptureResult.TONEMAP_MODE)
+                            +" noise="+result.get(CaptureResult.NOISE_REDUCTION_MODE)
+                            +" shading="+result.get(CaptureResult.SHADING_MODE));
+                }
+            }
+            if(!exposureRampScheduled && exposureIndex(exposureEv)==appliedExposureIndex) return;
+            Integer index=result.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION);
+            if(index==null || index!=appliedExposureIndex) return;
+            observedExposureIndex=index;
+            Integer state=result.get(CaptureResult.CONTROL_AE_STATE);
+            observedAeState=state==null?-1:state;
+            if(exposureSettled() && exposureIndex(exposureEv)!=appliedExposureIndex) scheduleExposureRamp(0);
+        }
+    };
+    private final Runnable syncFrame = new Runnable() {
+        @Override public void run() {
+            if (!running || videoCodec == null) return;
+            try {
+                Bundle request = new Bundle();
+                request.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+                videoCodec.setParameters(request);
+            } catch (Exception error) { RcLog.e("encoder", "keyframe request failed", error); }
+            main.postDelayed(this, 1000);
+        }
+    };
+    private int openGeneration;
+    private int sessionGeneration;
+    private boolean opening;
+    private boolean reopenAfterSave;
+    private boolean auxiliaryFailed;
+
+    CaptureEngine(Context context, TextureView preview, AppSettings settings, Listener listener) {
+        this.context = context; this.preview = preview; this.settings = settings; this.listener = listener;
+        manager = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
+    }
+
+    boolean isFront() { return front; }
+    boolean isCameraOpen() { return camera != null; }
+    boolean isCameraReady() { return camera != null && session != null; }
+    void ensureOpen(boolean frontRequested) { if (!opening && camera == null) open(frontRequested); }
+    boolean hasTorch() { Boolean value = characteristics == null ? false : characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE); return !front && Boolean.TRUE.equals(value); }
+    boolean torchOn() { return torch && hasTorch(); }
+    float zoom() { return zoom; }
+    float exposureEv() { return exposureEv; }
+    private float exposureStepEv() {
+        Rational step=characteristics==null?null:characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
+        return step==null?0f:step.floatValue();
+    }
+    private Range<Integer> exposureRange() { return characteristics==null?null:characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE); }
+    boolean exposureAvailable() { Range<Integer> range=exposureRange(); return range!=null && range.getLower()<0 && range.getUpper()>0 && exposureStepEv()>0f; }
+    boolean exposureSettling() { return exposureIndex(exposureEv)!=appliedExposureIndex || exposureStepAtMs!=0 && !exposureSettled() && SystemClock.elapsedRealtime()-exposureStepAtMs<240; }
+    float minExposureEv() { Range<Integer> range=exposureRange(); return range==null?0f:range.getLower()*exposureStepEv(); }
+    float maxExposureEv() { Range<Integer> range=exposureRange(); return range==null?0f:range.getUpper()*exposureStepEv(); }
+    private int exposureIndex(float ev) {
+        Range<Integer> range=exposureRange(); float step=exposureStepEv();
+        return range==null || step<=0f?0:Math.max(range.getLower(),Math.min(range.getUpper(),Math.round(ev/step)));
+    }
+    private boolean exposureSettled() {
+        return observedExposureIndex==appliedExposureIndex && (observedAeState==CaptureResult.CONTROL_AE_STATE_CONVERGED
+                || observedAeState==CaptureResult.CONTROL_AE_STATE_LOCKED
+                || observedAeState==CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED);
+    }
+    long cachedDurationUs() { return samples == null ? 0 : samples.cachedDurationUs(); }
+    private float hardwareMinZoom() { if (characteristics == null || android.os.Build.VERSION.SDK_INT < 30) return 1f; Range<Float> r = characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE); return r == null ? 1f : r.getLower(); }
+    float minZoom() { float hardware=hardwareMinZoom(); return !front && hardware<=.75f ? .6f : hardware; }
+    float hardwareMaxZoom() { if (characteristics == null) return 1f; Range<Float> r = android.os.Build.VERSION.SDK_INT < 30 ? null : characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE); if (r != null) return r.getUpper(); Float z = characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM); return z == null ? 1f : z; }
+    float maxZoom() { float hardware=hardwareMaxZoom(); return !front && !settings.hdr() && hardware>=10f ? 15f : Math.min(15f,hardware); }
+    private float cameraZoomRatio() {
+        float hardwareMin=hardwareMinZoom();
+        if (!front && hardwareMin>.6f && hardwareMin<=.75f && zoom<1f)
+            return hardwareMin+(zoom-.6f)*(1f-hardwareMin)/.4f;
+        return zoom;
+    }
+    boolean stabilizationAvailable() { int[] modes=characteristics==null?null:characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES); return modes!=null && Arrays.stream(modes).anyMatch(m -> m==CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON || android.os.Build.VERSION.SDK_INT>=33 && m==CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION); }
+    boolean previewStabilizationAvailable() { int[] modes=characteristics==null?null:characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES); return android.os.Build.VERSION.SDK_INT>=33 && modes!=null && Arrays.stream(modes).anyMatch(m -> m==CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION); }
+    private int stabilizationMode() {
+        if(!settings.stabilization()) return CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF;
+        if(android.os.Build.VERSION.SDK_INT>=33 && previewStabilizationAvailable()) return CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION;
+        return stabilizationAvailable()?CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON:CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF;
+    }
+    Size previewSize() { return size; }
+    int sensorOrientation() { Integer value = characteristics == null ? null : characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION); return value == null ? 90 : value; }
+    String qualityLabel() { return (size.getWidth() >= 3840 ? "4K" : size.getWidth() >= 2560 ? "2K" : "1080p") + " / " + fps + "fps"; }
+    boolean hdrAvailable() { return hdrAvailable(size,fps); }
+
+    private boolean hdrAvailable(Size dimension,int rate) {
+        if (android.os.Build.VERSION.SDK_INT < 33 || characteristics == null || findVideoEncoder(true,dimension,rate,true)==null) return false;
+        int[] capabilities = characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
+        boolean tenBitCamera = capabilities != null && Arrays.stream(capabilities).anyMatch(c -> c == CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_DYNAMIC_RANGE_TEN_BIT);
+        DynamicRangeProfiles profiles = characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES);
+        if (!tenBitCamera || profiles == null || !profiles.getSupportedProfiles().contains(DynamicRangeProfiles.HLG10)) return false;
+        return true;
+    }
+
+    @SuppressLint("MissingPermission")
+    void open(boolean frontRequested) {
+        try {
+            closeCamera();
+            front = frontRequested; cameraId = null;
+            settings.activeCamera(front);
+            float bestMin=Float.MAX_VALUE;
+            for (String id : manager.getCameraIdList()) {
+                CameraCharacteristics c = manager.getCameraCharacteristics(id);
+                Integer facing = c.get(CameraCharacteristics.LENS_FACING);
+                Range<Float> range=android.os.Build.VERSION.SDK_INT<30?null:c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+                RcLog.i("capability","camera id="+id+" facing="+facing+" zoom="+range+" physical="+c.getPhysicalCameraIds());
+                if (facing != null && facing == (front ? CameraCharacteristics.LENS_FACING_FRONT : CameraCharacteristics.LENS_FACING_BACK)) {
+                    float candidateMin=range==null?1f:range.getLower();
+                    if (cameraId==null || !front && candidateMin<bestMin) { cameraId = id; characteristics = c; bestMin=candidateMin; }
+                }
+            }
+            if (!front && !auxiliaryFailed && android.os.Build.VERSION.SDK_INT>=30 && android.os.Build.MANUFACTURER.equalsIgnoreCase("Xiaomi")) {
+                for (String hiddenId : new String[]{"2","3","4","5"}) {
+                    try {
+                        CameraCharacteristics c=manager.getCameraCharacteristics(hiddenId);
+                        Range<Float> range=c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+                        RcLog.i("capability","auxiliary id="+hiddenId+" facing="+c.get(CameraCharacteristics.LENS_FACING)+" zoom="+range+" physical="+c.getPhysicalCameraIds());
+                        if(range!=null && range.getLower()<bestMin && c.get(CameraCharacteristics.LENS_FACING)==CameraCharacteristics.LENS_FACING_BACK) {
+                            android.hardware.camera2.params.StreamConfigurationMap map=c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+                            if(map!=null && Arrays.asList(map.getOutputSizes(MediaCodec.class)).contains(new Size(1920,1080))) {
+                                cameraId=hiddenId; characteristics=c; bestMin=range.getLower();
+                            }
+                        }
+                    } catch (Exception unavailable) { RcLog.i("capability","auxiliary id="+hiddenId+" inaccessible"); }
+                }
+            }
+            if (cameraId == null) throw new IllegalStateException("Requested camera unavailable");
+            chooseQuality();
+            RcLog.i("capability","available qualities="+Arrays.toString(availableQualities()));
+            zoom = Math.max(minZoom(), Math.min(maxZoom(), zoom));
+            exposureEv = Math.max(minExposureEv(), Math.min(maxExposureEv(), exposureEv));
+            appliedExposureIndex=exposureIndex(exposureEv);
+            observedExposureIndex=Integer.MIN_VALUE; exposureStepAtMs=0;
+            final int generation = ++openGeneration;
+            opening = true;
+            RcLog.i("camera", "opening id=" + cameraId + " front=" + front + " size=" + size + " fps=" + fps + " zoom=" + zoom + " hdr=" + settings.hdr() + " hevc=" + settings.hevc());
+            manager.openCamera(cameraId, new CameraDevice.StateCallback() {
+                @Override public void onOpened(CameraDevice device) { if(generation!=openGeneration) { device.close(); return; } opening = false; camera = device; createSession(); }
+                @Override public void onDisconnected(CameraDevice device) { device.close(); if(generation!=openGeneration) return; opening=false; RcLog.w("camera", "disconnected " + cameraId); camera = null; if (tryFallbackAuxiliary()) return; interrupt("相机被其他应用占用"); }
+                @Override public void onError(CameraDevice device, int error) { device.close(); if(generation!=openGeneration) return; opening=false; RcLog.e("camera", "device error=" + error, null); camera = null; if (tryFallbackAuxiliary()) return; interrupt("相机发生错误（" + error + "）"); }
+            }, main);
+        } catch (Exception error) { opening=false; RcLog.e("camera", "open failed", error); if (tryFallbackAuxiliary()) return; listener.onError("无法打开相机：" + error.getMessage()); }
+    }
+
+    private boolean tryFallbackAuxiliary() {
+        if(front || auxiliaryFailed || "0".equals(cameraId)) return false;
+        auxiliaryFailed=true; RcLog.w("camera","auxiliary camera unavailable; retrying public rear camera"); open(false); return true;
+    }
+
+    private void chooseQuality() {
+        String q = settings.quality();
+        fps = q.endsWith("60") ? 60 : 30;
+        size = qualitySize(q);
+        android.hardware.camera2.params.StreamConfigurationMap map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+        Size[] sizes = map == null ? null : map.getOutputSizes(MediaCodec.class);
+        boolean supported = sizes != null && Arrays.asList(sizes).contains(size);
+        if (!supported || map.getOutputMinFrameDuration(MediaCodec.class, size) > 1_000_000_000L / fps || !supportsFps(fps)) {
+            RcLog.w("capability", "unsupported saved quality " + q + "; falling back to 1080p30");
+            size = new Size(1920,1080); fps = 30; settings.quality("1080p30");
+        }
+        if (!encoderSupports(settings.hevc(), size, fps)) {
+            if (settings.hevc() && encoderSupports(false, size, fps)) { settings.hevc(false); RcLog.w("capability", "H.265 unavailable for selected quality; use H.264"); }
+            else RcLog.w("capability", "no known hardware encoder for " + size + "@" + fps);
+        }
+        if (settings.hdr() && !hdrAvailable(size,fps)) {
+            settings.hdr(false);
+            listener.onSettingsAdjusted("当前镜头或画质不支持 HDR，已关闭 HDR");
+            RcLog.w("capability","saved HDR setting unavailable; disabled");
+        }
+        if (front && settings.mirrorOutput() && settings.hdr()) {
+            settings.hdr(false);
+            listener.onSettingsAdjusted("前置镜像成片暂不支持 HDR，已关闭 HDR");
+        }
+    }
+
+    boolean encoderSupports(boolean hevc, Size dimension, int rate) {
+        return findVideoEncoder(hevc,dimension,rate,false)!=null;
+    }
+
+    private String findVideoEncoder(boolean hevc, Size dimension, int rate, boolean tenBit) {
+        String mime = hevc ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
+        String softwareFallback=null;
+        for (MediaCodecInfo codec : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
+            if (!codec.isEncoder()) continue;
+            for (String type : codec.getSupportedTypes()) {
+                if (!type.equalsIgnoreCase(mime)) continue;
+                try {
+                    MediaCodecInfo.CodecCapabilities capabilities=codec.getCapabilitiesForType(type);
+                    MediaCodecInfo.VideoCapabilities caps = capabilities.getVideoCapabilities();
+                    if (!caps.areSizeAndRateSupported(dimension.getWidth(), dimension.getHeight(), rate)) continue;
+                    if (tenBit && !Arrays.stream(capabilities.profileLevels).anyMatch(p -> p.profile==MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)) continue;
+                    if (codec.isHardwareAccelerated()) return codec.getName();
+                    if (!tenBit && softwareFallback==null) softwareFallback=codec.getName();
+                } catch (Exception error) { RcLog.e("capability", "encoder query " + codec.getName(), error); }
+            }
+        }
+        return dimension.getWidth()<=1920 && rate<=30 ? softwareFallback : null;
+    }
+
+    private boolean supportsFps(int rate) {
+        Range<Integer>[] ranges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+        if (ranges == null) return rate == 30;
+        for (Range<Integer> range : ranges) if (range.contains(rate)) return true;
+        return false;
+    }
+
+    private Size qualitySize(String quality) {
+        if(quality.startsWith("4K")) return new Size(3840,2160);
+        if(quality.startsWith("2K")) return new Size(2560,1440);
+        return new Size(1920,1080);
+    }
+
+    String[] cameraQualities() {
+        if(characteristics==null) return new String[]{"1080p30"};
+        java.util.ArrayList<String> list=new java.util.ArrayList<>();
+        android.hardware.camera2.params.StreamConfigurationMap map=characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+        if(map==null) return new String[]{"1080p30"};
+        Size[] sizes=map.getOutputSizes(MediaCodec.class);
+        for(String q:new String[]{"1080p30","1080p60","2K30","2K60","4K30","4K60"}) {
+            Size candidate=qualitySize(q);
+            int rate=q.endsWith("60")?60:30;
+            if(sizes!=null && Arrays.asList(sizes).contains(candidate)
+                    && map.getOutputMinFrameDuration(MediaCodec.class,candidate)<=1_000_000_000L/rate
+                    && supportsFps(rate)) list.add(q);
+        }
+        return list.toArray(new String[0]);
+    }
+
+    String[] availableQualities() {
+        if (characteristics == null) return new String[]{"1080p30"};
+        java.util.ArrayList<String> list = new java.util.ArrayList<>();
+        android.hardware.camera2.params.StreamConfigurationMap map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+        if (map != null) for (String q : new String[]{"1080p30", "1080p60", "2K30", "2K60", "4K30", "4K60"}) {
+            Size candidate = qualitySize(q);
+            int rate = q.endsWith("60") ? 60 : 30;
+            Size[] sizes = map.getOutputSizes(MediaCodec.class);
+            boolean cameraSize=sizes != null && Arrays.asList(sizes).contains(candidate);
+            long minDuration=cameraSize?map.getOutputMinFrameDuration(MediaCodec.class,candidate):-1;
+            boolean cameraRate=cameraSize && minDuration<=1_000_000_000L/rate && supportsFps(rate);
+            boolean encoder=cameraRate && encoderSupports(settings.hevc(),candidate,rate);
+            boolean hdr=encoder && (!settings.hdr() || hdrAvailable(candidate,rate));
+            RcLog.i("capability","quality="+q+" camera="+cameraSize+" minFrameNs="+minDuration+" fpsRange="+supportsFps(rate)+" encoder="+encoder+" hdr="+hdr);
+            if(hdr) list.add(q);
+        }
+        return list.toArray(new String[0]);
+    }
+
+    private void createSession() {
+        if (camera == null || !preview.isAvailable()) return;
+        try {
+            final int generation = ++sessionGeneration;
+            stabilizationResultFrames=0;
+            if (session != null) { session.close(); session = null; }
+            if (previewSurface != null) previewSurface.release();
+            SurfaceTexture texture = preview.getSurfaceTexture();
+            texture.setDefaultBufferSize(size.getWidth(), size.getHeight());
+            previewSurface = new Surface(texture);
+            java.util.ArrayList<Surface> outputs = new java.util.ArrayList<>(); outputs.add(previewSurface);
+            Surface recordingInput=mirrorInput==null?encoderSurface:mirrorInput.inputSurface();
+            if (recordingInput != null) outputs.add(recordingInput);
+            request = camera.createCaptureRequest(encoderSurface == null ? CameraDevice.TEMPLATE_PREVIEW : CameraDevice.TEMPLATE_RECORD);
+            request.addTarget(previewSurface);
+            if (recordingInput != null) request.addTarget(recordingInput);
+            applyRequest();
+            CameraCaptureSession.StateCallback callback = new CameraCaptureSession.StateCallback() {
+                @Override public void onConfigured(CameraCaptureSession s) { if (generation!=sessionGeneration) { s.close(); return; } session = s; submit(); if(exposureIndex(exposureEv)!=appliedExposureIndex) scheduleExposureRamp(0); RcLog.i("camera", "session ready recording=" + (encoderSurface != null)); listener.onCameraReady(); }
+                @Override public void onConfigureFailed(CameraCaptureSession s) { s.close(); if (generation!=sessionGeneration) return; RcLog.w("camera", "session configuration failed"); downgradeFailedRecordingConfig(); interrupt("相机不支持当前录制组合"); }
+            };
+            if (android.os.Build.VERSION.SDK_INT >= 33 && encoderSurface != null && settings.hdr()) {
+                java.util.ArrayList<OutputConfiguration> configurations = new java.util.ArrayList<>();
+                for (Surface output : outputs) {
+                    OutputConfiguration configuration = new OutputConfiguration(output);
+                    configuration.setDynamicRangeProfile(DynamicRangeProfiles.HLG10);
+                    configurations.add(configuration);
+                }
+                camera.createCaptureSessionByOutputConfigurations(configurations,callback,main);
+                RcLog.i("camera","HLG10 session requested");
+            } else camera.createCaptureSession(outputs, callback, main);
+        } catch (Exception error) { RcLog.e("camera", "session setup failed", error); downgradeFailedRecordingConfig(); interrupt("相机配置失败"); }
+    }
+
+    private void downgradeFailedRecordingConfig() {
+        if (encoderSurface==null) return;
+        String previous=settings.quality();
+        boolean changed=settings.hdr() || settings.hevc() || settings.mirrorOutput() && front || !previous.equals("1080p30");
+        settings.hdr(false); settings.hevc(false);
+        if (front) settings.mirrorOutput(false);
+        settings.quality("1080p30");
+        if (changed) { reopenAfterSave=true; listener.onSettingsAdjusted("当前录制组合不可用，已切回 1080p/30fps 标准视频"); }
+    }
+
+    private void applyRequest() {
+        if (request == null) return;
+        request.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
+        int[] toneModes=characteristics.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES);
+        if(!settings.hdr() && fps<=30 && toneModes!=null && Arrays.stream(toneModes).anyMatch(mode->mode==CaptureRequest.TONEMAP_MODE_HIGH_QUALITY))
+            request.set(CaptureRequest.TONEMAP_MODE,CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
+        int[] noiseModes=characteristics.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES);
+        if(fps<=30 && noiseModes!=null && Arrays.stream(noiseModes).anyMatch(mode->mode==CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY))
+            request.set(CaptureRequest.NOISE_REDUCTION_MODE,CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY);
+        int[] shadingModes=characteristics.get(CameraCharacteristics.SHADING_AVAILABLE_MODES);
+        if(fps<=30 && shadingModes!=null && Arrays.stream(shadingModes).anyMatch(mode->mode==CaptureRequest.SHADING_MODE_HIGH_QUALITY))
+            request.set(CaptureRequest.SHADING_MODE,CaptureRequest.SHADING_MODE_HIGH_QUALITY);
+        request.set(CaptureRequest.CONTROL_AF_MODE, settings.dynamicFocus()
+                ? CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                : CaptureRequest.CONTROL_AF_MODE_AUTO);
+        Range<Integer>[] ranges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+        Range<Integer> selected = null;
+        if (ranges != null) for (Range<Integer> candidate : ranges) if (candidate.contains(fps) && (selected == null || candidate.getLower() > selected.getLower())) selected = candidate;
+        if (selected != null) request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, selected);
+        request.set(CaptureRequest.FLASH_MODE, torch && hasTorch() ? CaptureRequest.FLASH_MODE_TORCH : CaptureRequest.FLASH_MODE_OFF);
+        if (exposureStepEv()>0f && exposureRange()!=null) {
+            request.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,appliedExposureIndex);
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            request.set(CaptureRequest.CONTROL_ZOOM_RATIO, Math.max(hardwareMinZoom(),Math.min(cameraZoomRatio(),hardwareMaxZoom())));
+        } else {
+            Rect sensor = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+            if (sensor != null) {
+                int w = (int)(sensor.width() / zoom), h = (int)(sensor.height() / zoom);
+                int x = sensor.centerX() - w/2, y = sensor.centerY() - h/2;
+                request.set(CaptureRequest.SCALER_CROP_REGION, new Rect(x,y,x+w,y+h));
+            }
+        }
+        request.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, stabilizationMode());
+    }
+
+    private void submit() {
+        if (session == null || request == null) return;
+        try { session.setRepeatingRequest(request.build(), exposureResults, main); }
+        catch (Exception error) { RcLog.e("camera", "repeating request failed", error); interrupt("相机取景中断"); }
+    }
+
+    void zoomTo(float value) {
+        float next = Math.max(minZoom(), Math.min(maxZoom(), value));
+        if (Math.abs(next-zoom)<.0005f) return;
+        zoom = next;
+        if(mirrorInput!=null) mirrorInput.setExtraZoom(zoom/Math.max(1f,hardwareMaxZoom()));
+        applyRequest(); submit();
+        long now=SystemClock.elapsedRealtime();
+        if(now-lastZoomLogMs>=250 || Math.abs(zoom-minZoom())<.001f || Math.abs(zoom-maxZoom())<.001f) {
+            logZoom(); lastZoomLogMs=now;
+        }
+    }
+    void logZoom() { RcLog.i("zoom","display="+zoom+" camera="+Math.max(hardwareMinZoom(),Math.min(cameraZoomRatio(),hardwareMaxZoom()))+" extra="+Math.max(1f,zoom/hardwareMaxZoom())); }
+    void setExposureEv(float value) {
+        if (!exposureAvailable() || request==null) return;
+        int step=exposureIndex(value);
+        float selected=step*exposureStepEv();
+        if (Math.abs(selected-exposureEv)<.001f) return;
+        exposureEv=selected;
+        scheduleExposureRamp(0);
+    }
+    private void scheduleExposureRamp(long delayMs) {
+        if(exposureRampScheduled) return;
+        exposureRampScheduled=true;
+        main.postDelayed(exposureRamp,delayMs);
+    }
+    private final Runnable exposureRamp=() -> {
+        exposureRampScheduled=false;
+        if(session==null || request==null) return;
+        int target=exposureIndex(exposureEv);
+        if(target==appliedExposureIndex) return;
+        long now=SystemClock.elapsedRealtime(),elapsed=now-exposureStepAtMs;
+        if(exposureStepAtMs!=0 && (elapsed<90 || !exposureSettled() && elapsed<240)) {
+            scheduleExposureRamp(35); return;
+        }
+        int difference=target-appliedExposureIndex;
+        appliedExposureIndex+=Integer.signum(difference)*Math.min(2,Math.abs(difference));
+        observedExposureIndex=Integer.MIN_VALUE; observedAeState=-1;
+        exposureStepAtMs=now;
+        applyRequest(); submit();
+        scheduleExposureRamp(90);
+    };
+    void logExposure() { RcLog.i("exposure","targetEv="+exposureEv+" appliedEv="+(appliedExposureIndex*exposureStepEv())+" range="+minExposureEv()+".."+maxExposureEv()); }
+    void refreshCaptureControls() { stabilizationResultGeneration=-1; stabilizationResultFrames=0; applyRequest(); submit(); RcLog.i("camera", "dynamicFocus=" + settings.dynamicFocus() + " stabilizationMode=" + stabilizationMode()); }
+    void toggleTorch() { if (!hasTorch()) return; torch = !torch; applyRequest(); submit(); RcLog.i("camera", "torch=" + torch); }
+    void focus(float normalizedX, float normalizedY) {
+        if (request == null || characteristics == null) return;
+        Rect sensor = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+        if (sensor == null) return;
+        int x = sensor.left + (int)(sensor.width() * normalizedX), y = sensor.top + (int)(sensor.height() * normalizedY);
+        int d = Math.max(100, sensor.width()/20);
+        Rect rect = new Rect(Math.max(sensor.left,x-d), Math.max(sensor.top,y-d), Math.min(sensor.right,x+d), Math.min(sensor.bottom,y+d));
+        request.set(CaptureRequest.CONTROL_AF_REGIONS, new MeteringRectangle[]{new MeteringRectangle(rect, MeteringRectangle.METERING_WEIGHT_MAX)});
+        request.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO);
+        request.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START);
+        submit();
+        RcLog.i("focus", "tap x=" + normalizedX + " y=" + normalizedY);
+        main.postDelayed(() -> { if (request != null) { request.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE); request.set(CaptureRequest.CONTROL_AF_MODE, settings.dynamicFocus() ? CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO : CaptureRequest.CONTROL_AF_MODE_AUTO); submit(); } }, 1200);
+    }
+
+    void start(int displayRotation) throws Exception {
+        if (camera == null || running) throw new IllegalStateException("Camera not ready");
+        orientationHint = computeOrientation(displayRotation);
+        samples = new RollingSamples(context, settings.lookback(), orientationHint);
+        interrupted = false;
+        videoClockMode = 0;
+        String mime = settings.hevc() || settings.hdr() ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
+        MediaFormat format = MediaFormat.createVideoFormat(mime, size.getWidth(), size.getHeight());
+        format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+        format.setInteger(MediaFormat.KEY_BIT_RATE, (size.getWidth() >= 3840 ? 24_000_000 : size.getWidth() >= 2560 ? 14_000_000 : 8_000_000) * fps / 30);
+        format.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
+        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+        if (settings.hdr()) {
+            if (!hdrAvailable(size,fps)) throw new IllegalStateException("当前设备不支持该 HDR 画质");
+            format.setInteger(MediaFormat.KEY_PROFILE,MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10);
+            format.setInteger(MediaFormat.KEY_COLOR_STANDARD,MediaFormat.COLOR_STANDARD_BT2020);
+            format.setInteger(MediaFormat.KEY_COLOR_RANGE,MediaFormat.COLOR_RANGE_LIMITED);
+            format.setInteger(MediaFormat.KEY_COLOR_TRANSFER,MediaFormat.COLOR_TRANSFER_HLG);
+            RcLog.i("encoder","HLG10 HEVC Main10 configured");
+        }
+        String encoderName=findVideoEncoder(mime.equals(MediaFormat.MIMETYPE_VIDEO_HEVC),size,fps,settings.hdr());
+        if (encoderName==null) throw new IllegalStateException("当前画质缺少可用的视频编码器");
+        RcLog.i("encoder","selected="+encoderName);
+        videoCodec = MediaCodec.createByCodecName(encoderName);
+        try { videoCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE); }
+        catch (Exception error) {
+            RcLog.e("encoder","configuration rejected " + encoderName,error);
+            settings.hdr(false); settings.hevc(false); settings.quality("1080p30"); reopenAfterSave=true;
+            listener.onSettingsAdjusted("当前编码组合不可用，已切回 1080p/30fps 标准视频");
+            throw error;
+        }
+        encoderSurface = videoCodec.createInputSurface();
+        videoCodec.start();
+        if (front && settings.mirrorOutput() || !front && !settings.hdr())
+            mirrorInput = new MirrorEncoderInput(encoderSurface,size.getWidth(),size.getHeight(),orientationHint,
+                    front && settings.mirrorOutput(),zoom/Math.max(1f,hardwareMaxZoom()),
+                    () -> main.post(() -> interrupt("视频画面处理失败")));
+        running = true;
+        main.postDelayed(syncFrame,1000);
+        videoThread = new Thread(this::drainVideo, "rc-video-drain"); videoThread.start();
+        if (settings.audio()) startAudio();
+        createSession();
+        RcLog.i("capture", "pre-record start " + size + "@" + fps + " mime=" + mime + " orientation=" + orientationHint);
+    }
+
+    private int computeOrientation(int displayRotation) {
+        Integer sensor = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION);
+        int device = displayRotation * 90;
+        int value = (sensor == null ? 90 : sensor);
+        return front ? (value + device) % 360 : (value - device + 360) % 360;
+    }
+
+    private long videoClockNowUs() {
+        if (videoClockMode == 1) return SystemClock.elapsedRealtimeNanos()/1000;
+        if (videoClockMode == 2) return System.nanoTime()/1000;
+        if (videoClockMode == 3) return SystemClock.elapsedRealtimeNanos()/1000 - videoClockOffsetUs;
+        return -1;
+    }
+
+    void trigger() { if (samples != null) samples.trigger(videoClockNowUs()); }
+
+    private void drainVideo() {
+        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        long idleSince = -1;
+        try {
+            while (true) {
+                int index = videoCodec.dequeueOutputBuffer(info, 100_000);
+                if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) samples.format(RollingSamples.VIDEO, videoCodec.getOutputFormat());
+                else if (index >= 0) {
+                    if (info.size > 0 && videoClockMode == 0) {
+                        long elapsedUs = SystemClock.elapsedRealtimeNanos()/1000;
+                        long nanoUs = System.nanoTime()/1000;
+                        long elapsedDelta = Math.abs(elapsedUs-info.presentationTimeUs);
+                        long nanoDelta = Math.abs(nanoUs-info.presentationTimeUs);
+                        if (elapsedDelta <= nanoDelta && elapsedDelta < 2_000_000L) videoClockMode = 1;
+                        else if (nanoDelta < 2_000_000L) videoClockMode = 2;
+                        else { videoClockOffsetUs = elapsedUs-info.presentationTimeUs; videoClockMode = 3; }
+                        RcLog.i("clock", "mode=" + videoClockMode + " elapsedDeltaUs=" + elapsedDelta + " nanoDeltaUs=" + nanoDelta + " fallbackOffsetUs=" + videoClockOffsetUs);
+                    }
+                    samples.add(RollingSamples.VIDEO, videoCodec.getOutputBuffer(index), info);
+                    videoCodec.releaseOutputBuffer(index, false);
+                    if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break;
+                }
+                if (!running && index == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                    if (idleSince < 0) idleSince = SystemClock.elapsedRealtime();
+                    if (SystemClock.elapsedRealtime()-idleSince > 4000) { RcLog.w("encoder", "video EOS timed out; salvaging available samples"); break; }
+                } else if (index >= 0) idleSince = -1;
+            }
+        } catch (Exception error) { RcLog.e("encoder", "video drain failed", error); main.post(() -> interrupt("视频编码中断")); }
+    }
+
+    @SuppressLint("MissingPermission") private void startAudio() {
+        try {
+            int rate = 48000;
+            int min = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+            audioRecord = new AudioRecord(MediaRecorder.AudioSource.MIC, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(min*2, 16384));
+            if (audioRecord.getState() != AudioRecord.STATE_INITIALIZED) throw new IllegalStateException("AudioRecord initialization failed");
+            MediaFormat format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, rate, 1);
+            format.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC);
+            format.setInteger(MediaFormat.KEY_BIT_RATE, 128000);
+            audioCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC);
+            audioCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            if (android.os.Build.VERSION.SDK_INT >= 29) audioRecord.registerAudioRecordingCallback(context.getMainExecutor(), new AudioManager.AudioRecordingCallback() {
+                @Override public void onRecordingConfigChanged(java.util.List<AudioRecordingConfiguration> configurations) {
+                    for (AudioRecordingConfiguration configuration : configurations) {
+                        if (audioRecord != null && configuration.getClientAudioSessionId() == audioRecord.getAudioSessionId()) {
+                            boolean muted = configuration.isClientSilenced();
+                            if (muted != audioSilenced) { audioSilenced = muted; RcLog.w("audio", "system silenced microphone=" + muted); if (muted) listener.onAudioUnavailable(); }
+                            return;
+                        }
+                    }
+                }
+            });
+            audioCodec.start(); audioRecord.startRecording();
+            audioThread = new Thread(this::runAudio, "rc-audio"); audioThread.start();
+            RcLog.i("audio", "started 48k mono AAC");
+        } catch (Exception error) { RcLog.e("audio", "unavailable; video continues", error); stopAudioResources(); listener.onAudioUnavailable(); }
+    }
+
+    private void runAudio() {
+        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        long lastPts = -1;
+        boolean readFailureNotified = false;
+        ByteBuffer discardBeforeVideo = ByteBuffer.allocateDirect(4096);
+        try {
+            while (running) {
+                if (videoClockMode == 0) {
+                    discardBeforeVideo.clear();
+                    audioRecord.read(discardBeforeVideo, discardBeforeVideo.remaining(), AudioRecord.READ_BLOCKING);
+                    continue;
+                }
+                int input = audioCodec.dequeueInputBuffer(100_000);
+                if (input >= 0) {
+                    ByteBuffer b = audioCodec.getInputBuffer(input);
+                    b.clear();
+                    int read = audioRecord.read(b, Math.min(b.remaining(), 4096), AudioRecord.READ_BLOCKING);
+                    if (read < 0) {
+                        if (!readFailureNotified) { RcLog.w("audio", "microphone read=" + read + "; inserting silence"); main.post(listener::onAudioUnavailable); readFailureNotified=true; }
+                        b.clear(); b.put(new byte[2048]); read = 2048;
+                    } else if (readFailureNotified) { RcLog.i("audio", "microphone read recovered"); readFailureNotified=false; }
+                    long durationUs = read * 1_000_000L / (2L * 48000L);
+                    long pts = Math.max(lastPts + 1, videoClockNowUs() - durationUs);
+                    lastPts = pts;
+                    audioCodec.queueInputBuffer(input, 0, read, pts, 0);
+                }
+                drainAudio(info);
+            }
+            int input = audioCodec.dequeueInputBuffer(100_000);
+            if (input >= 0) audioCodec.queueInputBuffer(input, 0, 0, Math.max(lastPts+1,Math.max(0,videoClockNowUs())), MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+            for (int n=0; n<30; n++) { if (drainAudio(info)) break; }
+        } catch (Exception error) { RcLog.e("audio", "audio loop failed; video continues", error); main.post(listener::onAudioUnavailable); }
+    }
+
+    private boolean drainAudio(MediaCodec.BufferInfo info) throws Exception {
+        int index = audioCodec.dequeueOutputBuffer(info, 10_000);
+        if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) samples.format(RollingSamples.AUDIO, audioCodec.getOutputFormat());
+        else if (index >= 0) {
+            samples.add(RollingSamples.AUDIO, audioCodec.getOutputBuffer(index), info);
+            audioCodec.releaseOutputBuffer(index, false);
+            return (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
+        }
+        return false;
+    }
+
+    void stop(boolean save) {
+        if (!running && samples == null) return;
+        RcLog.i("capture", "stop save=" + save + " cachedUs=" + (samples == null ? 0 : samples.cachedDurationUs()));
+        running = false;
+        if (session != null) { try { session.stopRepeating(); session.abortCaptures(); } catch (Exception error) { RcLog.e("camera", "stopRepeating", error); } session.close(); session = null; }
+        if (mirrorInput != null) { mirrorInput.close(); mirrorInput=null; }
+        if (videoCodec != null) { try { videoCodec.signalEndOfInputStream(); } catch (Exception error) { RcLog.e("encoder", "video EOS", error); } }
+        Thread finalVideo = videoThread, finalAudio = audioThread;
+        RollingSamples finalSamples = samples;
+        new Thread(() -> {
+            try {
+                if (finalVideo != null) finalVideo.join(6000);
+                if (finalAudio != null) finalAudio.join(6000);
+                if (finalVideo != null && finalVideo.isAlive()) RcLog.w("encoder", "video drain still alive at finalize");
+                if (finalAudio != null && finalAudio.isAlive()) RcLog.w("audio", "audio drain still alive at finalize");
+                releaseCodecs();
+                Uri uri = null;
+                if (finalSamples != null) {
+                    if (save) uri = finalSamples.save(); else finalSamples.discard();
+                }
+                Uri result = uri;
+                main.post(() -> { samples = null; encoderSurface = null; restorePreviewAfterSave(); if (result != null) listener.onSaved(result); else listener.onDiscarded(); });
+            } catch (Exception error) {
+                RcLog.e("capture", "finalize failed", error);
+                if (finalSamples != null) finalSamples.discard();
+                main.post(() -> { samples = null; encoderSurface = null; restorePreviewAfterSave(); listener.onError("保存失败：" + error.getMessage()); });
+            }
+        }, "rc-finalize").start();
+    }
+
+    private void releaseCodecs() {
+        stopAudioResources();
+        if (mirrorInput != null) { mirrorInput.close(); mirrorInput=null; }
+        if (videoCodec != null) { try { videoCodec.stop(); } catch (Exception ignored) {} videoCodec.release(); videoCodec = null; }
+        if (encoderSurface != null) encoderSurface.release();
+    }
+    private void restorePreviewAfterSave() {
+        if (reopenAfterSave) { reopenAfterSave=false; if (camera!=null && preview.isAvailable()) open(front); }
+        else createSession();
+    }
+    private void stopAudioResources() {
+        if (audioRecord != null) { try { audioRecord.stop(); } catch (Exception ignored) {} audioRecord.release(); audioRecord = null; }
+        if (audioCodec != null) { try { audioCodec.stop(); } catch (Exception ignored) {} audioCodec.release(); audioCodec = null; }
+    }
+    private void interrupt(String reason) { if (interrupted) return; interrupted = true; RcLog.w("interrupt", reason); listener.onError(reason); }
+    void closeCamera() { openGeneration++; sessionGeneration++; opening=false; main.removeCallbacks(exposureRamp); exposureRampScheduled=false; if (session != null) { session.close(); session = null; } if (camera != null) { camera.close(); camera = null; } if (previewSurface != null) { previewSurface.release(); previewSurface = null; } }
+}

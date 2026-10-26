@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" role="img" aria-label="RetroCamera 标志：相机与回溯箭头">
+  <path fill="#172729" d="M24 0H84C97.3 0 108 10.7 108 24V84C108 97.3 97.3 108 84 108H24C10.7 108 0 97.3 0 84V24C0 10.7 10.7 0 24 0Z"/>
+  <path fill="#23393A" d="M18 48C18 40.3 24.3 34 32 34H76C83.7 34 90 40.3 90 48V72C90 79.7 83.7 86 76 86H32C24.3 86 18 79.7 18 72Z"/>
+  <path fill="none" stroke="#F5F3EB" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" d="M20 47C20 40 25 35 32 35H36L42 27H66L72 35H76C83 35 88 40 88 47V73C88 80 83 85 76 85H32C25 85 20 80 20 73Z"/>
+  <path fill="none" stroke="#F2AD73" stroke-width="6" stroke-linecap="round" d="M71 47A21 21 0 1 1 37 46"/>
+  <path fill="none" stroke="#F2AD73" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" d="M37 36L37 46L47 44"/>
+  <circle fill="#F7E9D6" cx="54" cy="59" r="7"/>
+  <circle fill="#F16D68" cx="77" cy="45" r="3"/>
+</svg>
