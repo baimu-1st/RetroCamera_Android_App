@@ -92,6 +92,7 @@ final class CaptureEngine {
                     RcLog.i("stabilization","requested="+wanted+" actual="+actual+" size="+size+" fps="+fps);
                     RcLog.i("image","tone="+result.get(CaptureResult.TONEMAP_MODE)
                             +" noise="+result.get(CaptureResult.NOISE_REDUCTION_MODE)
+                            +" edge="+result.get(CaptureResult.EDGE_MODE)
                             +" shading="+result.get(CaptureResult.SHADING_MODE));
                 }
             }
@@ -388,10 +389,17 @@ final class CaptureEngine {
         if(!settings.hdr() && fps<=30 && toneModes!=null && Arrays.stream(toneModes).anyMatch(mode->mode==CaptureRequest.TONEMAP_MODE_HIGH_QUALITY))
             request.set(CaptureRequest.TONEMAP_MODE,CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
         int[] noiseModes=characteristics.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES);
-        if(fps<=30 && noiseModes!=null && Arrays.stream(noiseModes).anyMatch(mode->mode==CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY))
+        if(fps<=30 && modeAvailable(noiseModes,CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY))
             request.set(CaptureRequest.NOISE_REDUCTION_MODE,CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY);
+        // Sharpening is the one post-processing stage that was left on the template default
+        // (EDGE_MODE_FAST). Under low light the high-quality denoiser above already softens
+        // fine texture, so pairing it with fast edge enhancement produced a noticeably flat
+        // image compared with the stock camera. Ask for high-quality sharpening as well.
+        int[] edgeModes=characteristics.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES);
+        if(fps<=30 && modeAvailable(edgeModes,CaptureRequest.EDGE_MODE_HIGH_QUALITY))
+            request.set(CaptureRequest.EDGE_MODE,CaptureRequest.EDGE_MODE_HIGH_QUALITY);
         int[] shadingModes=characteristics.get(CameraCharacteristics.SHADING_AVAILABLE_MODES);
-        if(fps<=30 && shadingModes!=null && Arrays.stream(shadingModes).anyMatch(mode->mode==CaptureRequest.SHADING_MODE_HIGH_QUALITY))
+        if(fps<=30 && modeAvailable(shadingModes,CaptureRequest.SHADING_MODE_HIGH_QUALITY))
             request.set(CaptureRequest.SHADING_MODE,CaptureRequest.SHADING_MODE_HIGH_QUALITY);
         request.set(CaptureRequest.CONTROL_AF_MODE, settings.dynamicFocus()
                 ? CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
@@ -417,10 +425,21 @@ final class CaptureEngine {
         request.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, stabilizationMode());
     }
 
-    private void submit() {
+    private     void submit() {
         if (session == null || request == null) return;
         try { session.setRepeatingRequest(request.build(), exposureResults, main); }
         catch (Exception error) { RcLog.e("camera", "repeating request failed", error); interrupt("相机取景中断"); }
+    }
+
+    /**
+     * EDGE / NOISE_REDUCTION / SHADING all use 0 as their OFF constant, and a device that
+     * supports every mode of the enum is allowed to advertise only [OFF]. TONEMAP does not
+     * follow this rule (its 0 is CONTRAST_CURVE), so it keeps the explicit check above.
+     */
+    private static boolean modeAvailable(int[] advertised,int wanted) {
+        if(advertised==null) return false;
+        for(int mode:advertised) if(mode==wanted || mode==0) return true;
+        return false;
     }
 
     void zoomTo(float value) {

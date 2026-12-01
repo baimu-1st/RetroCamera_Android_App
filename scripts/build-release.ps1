@@ -138,7 +138,8 @@ function Write-Sidecar([string]$file) {
 
 Write-Sidecar $distApk
 
-Remove-Item $distZip -ErrorAction SilentlyContinue
+# The host may enforce fail-closed deletion hooks, so only touch files that exist.
+if (Test-Path $distZip) { Remove-Item $distZip -Force }
 Compress-Archive -Path $distApk, "$distApk.sha256" -DestinationPath $distZip
 Write-Sidecar $distZip
 
@@ -146,7 +147,8 @@ Write-Sidecar $distZip
 if ($Install) {
     if (-not (Test-Path $adb)) { Write-Fail "adb not found at $adb" }
     Invoke-Native -FilePath $adb -Arguments @('start-server') | Out-Null
-    $devices = (& $adb devices) | Select-String '\tdevice$'
+    # adb prints CRLF on Windows, so anchor the state match loosely.
+    $devices = (& $adb devices) | Select-String '\sdevice\s*$'
     if (-not $devices) { Write-Fail 'No authorized adb device found.' }
     Write-Step "Installing $distApk"
     $code = Invoke-Native -FilePath $adb -Arguments @('install', '-r', $distApk)
