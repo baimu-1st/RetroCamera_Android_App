@@ -16,6 +16,7 @@ import android.hardware.camera2.TotalCaptureResult;
 import android.hardware.camera2.params.DynamicRangeProfiles;
 import android.hardware.camera2.params.MeteringRectangle;
 import android.hardware.camera2.params.OutputConfiguration;
+import android.hardware.camera2.params.TonemapCurve;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.AudioManager;
@@ -76,6 +77,7 @@ final class CaptureEngine {
     private boolean interrupted;
     private boolean audioSilenced;
     private long lastZoomLogMs;
+    private long lastAeLogMs;
     // Camera vendors may timestamp encoded frames against either elapsedRealtime or nanoTime.
     // Choose the matching clock from the first encoded frame so AAC uses the same timebase.
     private volatile int videoClockMode;
@@ -83,6 +85,16 @@ final class CaptureEngine {
     private final CameraCaptureSession.CaptureCallback exposureResults=new CameraCaptureSession.CaptureCallback() {
         @Override public void onCaptureCompleted(CameraCaptureSession source,CaptureRequest captureRequest,TotalCaptureResult result) {
             if(source!=session) return;
+            // Sampling the metering result tells us whether a dim preview comes from AE
+            // choosing a low exposure or from the tone curve crushing the midtones.
+            if(SystemClock.elapsedRealtime()-lastAeLogMs>=2000) {
+                lastAeLogMs=SystemClock.elapsedRealtime();
+                RcLog.i("ae","iso="+result.get(CaptureResult.SENSOR_SENSITIVITY)
+                        +" exposureNs="+result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                        +" state="+result.get(CaptureResult.CONTROL_AE_STATE)
+                        +" evIndex="+result.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION)
+                        +" tone="+result.get(CaptureResult.TONEMAP_MODE));
+            }
             if(stabilizationResultGeneration!=sessionGeneration) {
                 stabilizationResultFrames++;
                 Integer actual=result.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE);
@@ -385,9 +397,7 @@ final class CaptureEngine {
     private void applyRequest() {
         if (request == null) return;
         request.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
-        int[] toneModes=characteristics.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES);
-        if(!settings.hdr() && fps<=30 && toneModes!=null && Arrays.stream(toneModes).anyMatch(mode->mode==CaptureRequest.TONEMAP_MODE_HIGH_QUALITY))
-            request.set(CaptureRequest.TONEMAP_MODE,CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
+        applyToneMap(request);
         int[] noiseModes=characteristics.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES);
         if(fps<=30 && modeAvailable(noiseModes,CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY))
             request.set(CaptureRequest.NOISE_REDUCTION_MODE,CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY);
@@ -439,6 +449,50 @@ final class CaptureEngine {
     private static boolean modeAvailable(int[] advertised,int wanted) {
         if(advertised==null) return false;
         for(int mode:advertised) if(mode==wanted || mode==0) return true;
+        return false;
+    }
+
+    // The stock camera's video pipeline sits well above the 18% grey a plain AE exposure lands
+    // on. Raising AE compensation cannot fix that here: on this HAL a zero compensation drops
+    // the sensor to a far lower gain than any non-zero value, which made 0 EV the darkest stop
+    // on the ruler and left a non-zero default as the only workaround. Shape the response curve
+    // instead, which is a pixel mapping and therefore independent of metering.
+    private static final float[] TONE_CURVE_X = {0f, 0.25f, 0.5f, 0.75f, 1f};
+    private static final float[] TONE_CURVE_Y = {0f, 0.30f, 0.62f, 0.84f, 1f};
+
+    private void applyToneMap(CaptureRequest.Builder target) {
+        int[] toneModes = characteristics.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES);
+        if (toneModes == null) return;
+        // A custom SDR curve must not be applied to an HLG10 session.
+        if (!settings.hdr()
+                && supportsToneMode(toneModes, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE)
+                && curvePointsAvailable()) {
+            target.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE);
+            float[] curve = interleavedCurve();
+            target.set(CaptureRequest.TONEMAP_CURVE, new TonemapCurve(curve, curve, curve));
+            return;
+        }
+        if (supportsToneMode(toneModes, CaptureRequest.TONEMAP_MODE_FAST))
+            target.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_FAST);
+    }
+
+    /** TonemapCurve expects one interleaved [x0,y0,x1,y1,...] array per colour channel. */
+    private static float[] interleavedCurve() {
+        float[] curve = new float[TONE_CURVE_X.length * 2];
+        for (int i = 0; i < TONE_CURVE_X.length; i++) {
+            curve[i * 2] = TONE_CURVE_X[i];
+            curve[i * 2 + 1] = TONE_CURVE_Y[i];
+        }
+        return curve;
+    }
+
+    private boolean curvePointsAvailable() {
+        Integer maximum = characteristics.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS);
+        return maximum != null && maximum >= TONE_CURVE_X.length;
+    }
+
+    private static boolean supportsToneMode(int[] modes,int wanted) {
+        for(int mode:modes) if(mode==wanted) return true;
         return false;
     }
 

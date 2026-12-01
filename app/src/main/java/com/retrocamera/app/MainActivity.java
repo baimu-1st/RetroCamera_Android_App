@@ -208,7 +208,9 @@ public final class MainActivity extends Activity implements CaptureEngine.Listen
                 float dx=event.getX()-touchStartX,dy=event.getY()-touchStartY;
                 if(!exposureDragging && Math.abs(dy)>dp(12) && Math.abs(dy)>Math.abs(dx)*1.2f) exposureDragging=true;
                 if(exposureDragging) {
-                    engine.setExposureEv(touchStartExposure-dy/dp(80));
+                    // 130dp of travel per EV keeps the 1/6 EV steps of this sensor distinguishable
+                    // instead of jumping several steps on a small finger movement.
+                    engine.setExposureEv(touchStartExposure-dy/dp(130));
                     exposureRuler.setExposure(engine.exposureEv(),engine.minExposureEv(),engine.maxExposureEv());
                     exposureRuler.setVisibility(View.VISIBLE);
                 }
