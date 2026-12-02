@@ -479,7 +479,8 @@ public final class MainActivity extends Activity implements CaptureEngine.Listen
         RcLog.i("probe", "sweep step=" + probeSweepStep + " ev=" + ev);
         engine.setExposureEv(ev);
         probeSweepStep++;
-        if (probeSweepStep < probeSweep.length) preview.postDelayed(this::advanceProbeSweep, 3500);
+        // 900ms is short enough to act like a continuous drag rather than a sequence of jumps.
+        if (probeSweepStep < probeSweep.length) preview.postDelayed(this::advanceProbeSweep, 900);
     }
     @Override public void onSettingsAdjusted(String message) { toast(message); updateUi(); }
     private void toast(String value) { Toast.makeText(this,value,Toast.LENGTH_SHORT).show(); }

@@ -70,9 +70,6 @@ final class CaptureEngine {
     private int observedAeState=-1;
     private long exposureStepAtMs;
     private boolean exposureRampScheduled;
-    /** Set when the ruler moved down far enough that the HAL's gain will not follow. */
-    private boolean exposureDropped;
-    private long lastExposureRebuildMs;
     private int stabilizationResultGeneration=-1;
     private int stabilizationResultFrames;
     private Size size = new Size(1920, 1080);
@@ -109,6 +106,8 @@ final class CaptureEngine {
                         +" evIndex="+result.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION)
                         +" boost="+result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)
                         +" zoom="+zoom+" physical="+lastActivePhysicalId
+                        +" awb="+result.get(CaptureResult.CONTROL_AWB_STATE)
+                        +" rggb="+formatGains(result.get(CaptureResult.COLOR_CORRECTION_GAINS))
                         +" tone="+result.get(CaptureResult.TONEMAP_MODE));
             }
             if(stabilizationResultGeneration!=sessionGeneration) {
@@ -589,20 +588,6 @@ final class CaptureEngine {
      * Forces the AE to re-run metering at the current compensation. Used because this HAL's AE
      * tracks compensation upwards but keeps a stale, much higher gain when it arrives from above.
      */
-    /**
-     * Rebuilds the capture session so AE starts from a clean state. Needed because this HAL keeps
-     * a stale, much higher gain when metering compensation moves down: an identical request gives
-     * ISO 1673 arriving from above but 721 arriving from below, and neither re-submitting nor a
-     * precapture trigger makes it fall back.
-     */
-    private final Runnable exposureRebuild=() -> {
-        exposureDropped=false;
-        if(opening || session==null) return;
-        if(SystemClock.elapsedRealtime()-lastExposureRebuildMs<1200) return;
-        lastExposureRebuildMs=SystemClock.elapsedRealtime();
-        RcLog.i("exposure","rebuilding session to reset AE (iso was "+lastIso+")");
-        open(front);
-    };
 
     /**
      * EDGE / NOISE_REDUCTION / SHADING all use 0 as their OFF constant, and a device that
@@ -654,9 +639,6 @@ final class CaptureEngine {
         float selected=step*exposureStepEv();
         if (Math.abs(selected-exposureEv)<.001f) return;
         exposureEv=selected;
-        // A meaningful move down leaves the sensor on a gain the HAL will not give back.
-        // Two stops is the normal working range and does not trigger it; three or more does.
-        if (appliedExposureIndex - targetExposureIndex() >= 3) exposureDropped=true;
         scheduleExposureRamp(0);
     }
     private void scheduleExposureRamp(long delayMs) {
@@ -668,31 +650,22 @@ final class CaptureEngine {
         exposureRampScheduled=false;
         if(session==null || request==null) return;
         int target=targetExposureIndex();
-        if(target==appliedExposureIndex) {
-            // This HAL's AE follows metering compensation upwards but keeps a stale, much higher
-            // gain when it arrives from above: the same request yields ISO 1698 coming down and
-            // 721 coming up. Neither a re-submit nor a precapture trigger makes it fall back, so
-            // the session has to be rebuilt to reset metering. Only done after a real drop, and
-            // rate limited so dragging the ruler does not flicker.
-            if(exposureDropped) {
-                // Debounced: wait until the drag has stopped so the rebuild happens once, not on
-                // every intermediate stop.
-                main.removeCallbacks(exposureRebuild);
-                main.postDelayed(exposureRebuild,650);
-            }
-            return;
-        }
-        long now=SystemClock.elapsedRealtime(),elapsed=now-exposureStepAtMs;
-        if(exposureStepAtMs!=0 && (elapsed<90 || !exposureSettled() && elapsed<240)) {
-            scheduleExposureRamp(35); return;
-        }
-        int difference=target-appliedExposureIndex;
-        appliedExposureIndex+=Integer.signum(difference)*Math.min(2,Math.abs(difference));
+        if(target==appliedExposureIndex) return;
+        // Apply the target in one step. The previous implementation walked towards it in steps of
+        // two and waited for AE to settle between them; while dragging, the target kept moving and
+        // the walk raced with itself, leaving the sensor on an intermediate stop. That is what made
+        // "back to 0" look far brighter than 0. The HAL already smooths exposure changes itself.
+        appliedExposureIndex=target;
         observedExposureIndex=Integer.MIN_VALUE; observedAeState=-1;
-        exposureStepAtMs=now;
+        exposureStepAtMs=SystemClock.elapsedRealtime();
         applyRequest(); submit();
-        scheduleExposureRamp(90);
     };
+    private static String formatGains(android.hardware.camera2.params.RggbChannelVector gains) {
+        if (gains == null) return "n/a";
+        return String.format(java.util.Locale.US, "%.2f/%.2f/%.2f",
+                gains.getRed(), gains.getGreenEven(), gains.getBlue());
+    }
+
     void logExposure() { RcLog.i("exposure","uiEv="+exposureEv+" sentIndex="+appliedExposureIndex+" sentEv="+(appliedExposureIndex*exposureStepEv())+" range="+minExposureEv()+".."+maxExposureEv()); }
     void refreshCaptureControls() { stabilizationResultGeneration=-1; stabilizationResultFrames=0; applyRequest(); submit(); RcLog.i("camera", "dynamicFocus=" + settings.dynamicFocus() + " stabilizationMode=" + stabilizationMode()); }
     void toggleTorch() { if (!hasTorch()) return; torch = !torch; applyRequest(); submit(); RcLog.i("camera", "torch=" + torch); }
