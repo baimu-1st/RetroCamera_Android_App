@@ -105,6 +105,7 @@ final class CaptureEngine {
                         +" state="+result.get(CaptureResult.CONTROL_AE_STATE)
                         +" evIndex="+result.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION)
                         +" boost="+result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)
+                        +" zoom="+zoom+" physical="+lastActivePhysicalId
                         +" tone="+result.get(CaptureResult.TONEMAP_MODE));
             }
             if(stabilizationResultGeneration!=sessionGeneration) {
