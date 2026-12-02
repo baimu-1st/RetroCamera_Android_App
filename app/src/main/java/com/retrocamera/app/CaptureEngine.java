@@ -77,6 +77,10 @@ final class CaptureEngine {
     private boolean audioSilenced;
     private long lastZoomLogMs;
     private long lastAeLogMs;
+    private volatile long lastIso=-1;
+    private volatile long lastExposureNs=-1;
+    private int boostOverride=-1;
+    private boolean boostProbeStarted;
     // Camera vendors may timestamp encoded frames against either elapsedRealtime or nanoTime.
     // Choose the matching clock from the first encoded frame so AAC uses the same timebase.
     private volatile int videoClockMode;
@@ -84,6 +88,10 @@ final class CaptureEngine {
     private final CameraCaptureSession.CaptureCallback exposureResults=new CameraCaptureSession.CaptureCallback() {
         @Override public void onCaptureCompleted(CameraCaptureSession source,CaptureRequest captureRequest,TotalCaptureResult result) {
             if(source!=session) return;
+            Integer iso=result.get(CaptureResult.SENSOR_SENSITIVITY);
+            Long exposureNs=result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+            if(iso!=null) lastIso=iso;
+            if(exposureNs!=null) lastExposureNs=exposureNs;
             // Sampling the metering result tells us whether a dim preview comes from AE
             // choosing a low exposure or from the tone curve crushing the midtones.
             if(SystemClock.elapsedRealtime()-lastAeLogMs>=2000) {
@@ -92,6 +100,7 @@ final class CaptureEngine {
                         +" exposureNs="+result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
                         +" state="+result.get(CaptureResult.CONTROL_AE_STATE)
                         +" evIndex="+result.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION)
+                        +" boost="+result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)
                         +" tone="+result.get(CaptureResult.TONEMAP_MODE));
             }
             if(stabilizationResultGeneration!=sessionGeneration) {
@@ -154,18 +163,33 @@ final class CaptureEngine {
     boolean exposureAvailable() { Range<Integer> range=exposureRange(); return range!=null && range.getLower()<0 && range.getUpper()>0 && exposureStepEv()>0f; }
     boolean exposureSettling() { return targetExposureIndex()!=appliedExposureIndex || exposureStepAtMs!=0 && !exposureSettled() && SystemClock.elapsedRealtime()-exposureStepAtMs<240; }
 
-    // This HAL treats metering compensation as a two-state switch: a compensation of exactly 0
-    // drops the sensor to a far lower gain than any non-zero value does, so the ruler's centre
-    // stop is darker than both of its neighbours. Measured on an 2210132C at a fixed 20ms
-    // exposure: index 0 -> ISO 1012, index -1 -> ISO 3226, a 1.56 stop jump for a 1/6 stop
-    // setting. Never send an exact zero; bias the request by one step so the ruler stays
-    // monotonic. One step is 1/6 EV, small enough to be invisible on a HAL that behaves.
-    private static final int EXPOSURE_METER_OFFSET = 1;
+    // This HAL treats metering compensation as a two-state switch, not as a scale: a
+    // compensation of exactly 0 drops the sensor to a far lower gain than any non-zero value
+    // does. Measured at a fixed 20ms exposure on an 2210132C: index 0 -> ISO 1012,
+    // index -1 -> ISO 3226. Shifting the whole ruler by one step just moves that dip to the
+    // next stop down, which is exactly what a previous build did.
+    //
+    // So metering compensation is no longer used as the brightness control. It is pinned to a
+    // non-zero index purely to stay off the broken value, and the ruler drives the post-raw
+    // digital gain instead, which is applied after AE metering and therefore not cancelled out
+    // by the control loop.
+    private static final int AE_METER_SAFE_INDEX = 1;
 
     private int targetExposureIndex() {
+        int base=exposureIndex(exposureEv);
+        // Negative stops already sit off the broken value and behave monotonically, so keep them.
+        int index = base >= 0 ? AE_METER_SAFE_INDEX : base;
         Range<Integer> range=exposureRange();
-        int index=exposureIndex(exposureEv)+EXPOSURE_METER_OFFSET;
         return range==null?index:Math.max(range.getLower(),Math.min(range.getUpper(),index));
+    }
+
+    /** Ruler stop above zero maps to a linear gain; 0 EV and below leave the gain at unity. */
+    private int targetPostRawBoost() {
+        Range<Integer> range=characteristics==null?null:characteristics.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE);
+        if(range==null) return 100;
+        float ev=Math.max(0f,exposureEv);
+        int wanted=Math.round(100f*(float)Math.pow(2f,ev));
+        return Math.max(range.getLower(),Math.min(range.getUpper(),wanted));
     }
     float minExposureEv() { Range<Integer> range=exposureRange(); return range==null?0f:range.getLower()*exposureStepEv(); }
     float maxExposureEv() { Range<Integer> range=exposureRange(); return range==null?0f:range.getUpper()*exposureStepEv(); }
@@ -381,7 +405,7 @@ final class CaptureEngine {
             if (recordingInput != null) request.addTarget(recordingInput);
             applyRequest();
             CameraCaptureSession.StateCallback callback = new CameraCaptureSession.StateCallback() {
-                @Override public void onConfigured(CameraCaptureSession s) { if (generation!=sessionGeneration) { s.close(); return; } session = s; submit(); if(targetExposureIndex()!=appliedExposureIndex) scheduleExposureRamp(0); RcLog.i("camera", "session ready recording=" + (encoderSurface != null)); listener.onCameraReady(); }
+                @Override public void onConfigured(CameraCaptureSession s) { if (generation!=sessionGeneration) { s.close(); return; } session = s; submit(); if(targetExposureIndex()!=appliedExposureIndex) scheduleExposureRamp(0); RcLog.i("camera", "session ready recording=" + (encoderSurface != null)); scheduleBoostProbe(); listener.onCameraReady(); }
                 @Override public void onConfigureFailed(CameraCaptureSession s) { s.close(); if (generation!=sessionGeneration) return; RcLog.w("camera", "session configuration failed"); downgradeFailedRecordingConfig(); interrupt("相机不支持当前录制组合"); }
             };
             if (android.os.Build.VERSION.SDK_INT >= 33 && encoderSurface != null && settings.hdr()) {
@@ -434,6 +458,11 @@ final class CaptureEngine {
         request.set(CaptureRequest.FLASH_MODE, torch && hasTorch() ? CaptureRequest.FLASH_MODE_TORCH : CaptureRequest.FLASH_MODE_OFF);
         if (exposureStepEv()>0f && exposureRange()!=null) {
             request.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,appliedExposureIndex);
+        }
+        Range<Integer> boostRange=characteristics.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE);
+        if (boostRange!=null) {
+            request.set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST,
+                    boostOverride>=0?boostOverride:targetPostRawBoost());
         }
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             request.set(CaptureRequest.CONTROL_ZOOM_RATIO, Math.max(hardwareMinZoom(),Math.min(cameraZoomRatio(),hardwareMaxZoom())));
@@ -522,7 +551,30 @@ final class CaptureEngine {
         applyRequest(); submit();
         scheduleExposureRamp(90);
     };
-    void logExposure() { RcLog.i("exposure","uiEv="+exposureEv+" sentIndex="+appliedExposureIndex+" sentEv="+(appliedExposureIndex*exposureStepEv())+" range="+minExposureEv()+".."+maxExposureEv()); }
+    void logExposure() { RcLog.i("exposure","uiEv="+exposureEv+" sentIndex="+appliedExposureIndex+" sentEv="+(appliedExposureIndex*exposureStepEv())+" boost="+targetPostRawBoost()+" range="+minExposureEv()+".."+maxExposureEv()); }
+
+    /**
+     * One-shot check that the post-raw gain really reaches the image instead of being cancelled
+     * by AE. If ISO falls by the same factor the gain was raised, the control loop is undoing
+     * it and the gain path is useless on this device; if ISO holds, the gain is real.
+     * Runs once per process, ~7s after the first session, then restores normal exposure.
+     */
+    private void scheduleBoostProbe() {
+        if(boostProbeStarted) return;
+        Range<Integer> range=characteristics==null?null:characteristics.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE);
+        if(range==null || range.getUpper()<=100) { RcLog.i("boost","no usable post-raw gain range"); return; }
+        boostProbeStarted=true;
+        final int probe=Math.min(range.getUpper(),200);
+        main.postDelayed(() -> {
+            RcLog.i("boost","probe baseline iso="+lastIso+" exposureNs="+lastExposureNs+" boost=100");
+            boostOverride=probe; applyRequest(); submit();
+            main.postDelayed(() -> {
+                RcLog.i("boost","probe raised iso="+lastIso+" exposureNs="+lastExposureNs+" boost="+probe);
+                boostOverride=-1; applyRequest(); submit();
+                main.postDelayed(() -> RcLog.i("boost","probe restored iso="+lastIso+" exposureNs="+lastExposureNs+" boost=100"),3000);
+            },3000);
+        },4000);
+    }
     void refreshCaptureControls() { stabilizationResultGeneration=-1; stabilizationResultFrames=0; applyRequest(); submit(); RcLog.i("camera", "dynamicFocus=" + settings.dynamicFocus() + " stabilizationMode=" + stabilizationMode()); }
     void toggleTorch() { if (!hasTorch()) return; torch = !torch; applyRequest(); submit(); RcLog.i("camera", "torch=" + torch); }
     void focus(float normalizedX, float normalizedY) {
