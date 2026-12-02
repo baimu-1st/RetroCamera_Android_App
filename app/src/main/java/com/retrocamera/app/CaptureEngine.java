@@ -16,7 +16,6 @@ import android.hardware.camera2.TotalCaptureResult;
 import android.hardware.camera2.params.DynamicRangeProfiles;
 import android.hardware.camera2.params.MeteringRectangle;
 import android.hardware.camera2.params.OutputConfiguration;
-import android.hardware.camera2.params.TonemapCurve;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.AudioManager;
@@ -108,13 +107,13 @@ final class CaptureEngine {
                             +" shading="+result.get(CaptureResult.SHADING_MODE));
                 }
             }
-            if(!exposureRampScheduled && exposureIndex(exposureEv)==appliedExposureIndex) return;
+            if(!exposureRampScheduled && targetExposureIndex()==appliedExposureIndex) return;
             Integer index=result.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION);
             if(index==null || index!=appliedExposureIndex) return;
             observedExposureIndex=index;
             Integer state=result.get(CaptureResult.CONTROL_AE_STATE);
             observedAeState=state==null?-1:state;
-            if(exposureSettled() && exposureIndex(exposureEv)!=appliedExposureIndex) scheduleExposureRamp(0);
+            if(exposureSettled() && targetExposureIndex()!=appliedExposureIndex) scheduleExposureRamp(0);
         }
     };
     private final Runnable syncFrame = new Runnable() {
@@ -153,7 +152,21 @@ final class CaptureEngine {
     }
     private Range<Integer> exposureRange() { return characteristics==null?null:characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE); }
     boolean exposureAvailable() { Range<Integer> range=exposureRange(); return range!=null && range.getLower()<0 && range.getUpper()>0 && exposureStepEv()>0f; }
-    boolean exposureSettling() { return exposureIndex(exposureEv)!=appliedExposureIndex || exposureStepAtMs!=0 && !exposureSettled() && SystemClock.elapsedRealtime()-exposureStepAtMs<240; }
+    boolean exposureSettling() { return targetExposureIndex()!=appliedExposureIndex || exposureStepAtMs!=0 && !exposureSettled() && SystemClock.elapsedRealtime()-exposureStepAtMs<240; }
+
+    // This HAL treats metering compensation as a two-state switch: a compensation of exactly 0
+    // drops the sensor to a far lower gain than any non-zero value does, so the ruler's centre
+    // stop is darker than both of its neighbours. Measured on an 2210132C at a fixed 20ms
+    // exposure: index 0 -> ISO 1012, index -1 -> ISO 3226, a 1.56 stop jump for a 1/6 stop
+    // setting. Never send an exact zero; bias the request by one step so the ruler stays
+    // monotonic. One step is 1/6 EV, small enough to be invisible on a HAL that behaves.
+    private static final int EXPOSURE_METER_OFFSET = 1;
+
+    private int targetExposureIndex() {
+        Range<Integer> range=exposureRange();
+        int index=exposureIndex(exposureEv)+EXPOSURE_METER_OFFSET;
+        return range==null?index:Math.max(range.getLower(),Math.min(range.getUpper(),index));
+    }
     float minExposureEv() { Range<Integer> range=exposureRange(); return range==null?0f:range.getLower()*exposureStepEv(); }
     float maxExposureEv() { Range<Integer> range=exposureRange(); return range==null?0f:range.getUpper()*exposureStepEv(); }
     private int exposureIndex(float ev) {
@@ -234,7 +247,7 @@ final class CaptureEngine {
             RcLog.i("capability","available qualities="+Arrays.toString(availableQualities()));
             zoom = Math.max(minZoom(), Math.min(maxZoom(), zoom));
             exposureEv = Math.max(minExposureEv(), Math.min(maxExposureEv(), exposureEv));
-            appliedExposureIndex=exposureIndex(exposureEv);
+            appliedExposureIndex=targetExposureIndex();
             observedExposureIndex=Integer.MIN_VALUE; exposureStepAtMs=0;
             final int generation = ++openGeneration;
             opening = true;
@@ -368,7 +381,7 @@ final class CaptureEngine {
             if (recordingInput != null) request.addTarget(recordingInput);
             applyRequest();
             CameraCaptureSession.StateCallback callback = new CameraCaptureSession.StateCallback() {
-                @Override public void onConfigured(CameraCaptureSession s) { if (generation!=sessionGeneration) { s.close(); return; } session = s; submit(); if(exposureIndex(exposureEv)!=appliedExposureIndex) scheduleExposureRamp(0); RcLog.i("camera", "session ready recording=" + (encoderSurface != null)); listener.onCameraReady(); }
+                @Override public void onConfigured(CameraCaptureSession s) { if (generation!=sessionGeneration) { s.close(); return; } session = s; submit(); if(targetExposureIndex()!=appliedExposureIndex) scheduleExposureRamp(0); RcLog.i("camera", "session ready recording=" + (encoderSurface != null)); listener.onCameraReady(); }
                 @Override public void onConfigureFailed(CameraCaptureSession s) { s.close(); if (generation!=sessionGeneration) return; RcLog.w("camera", "session configuration failed"); downgradeFailedRecordingConfig(); interrupt("相机不支持当前录制组合"); }
             };
             if (android.os.Build.VERSION.SDK_INT >= 33 && encoderSurface != null && settings.hdr()) {
@@ -452,43 +465,15 @@ final class CaptureEngine {
         return false;
     }
 
-    // The stock camera's video pipeline sits well above the 18% grey a plain AE exposure lands
-    // on. Raising AE compensation cannot fix that here: on this HAL a zero compensation drops
-    // the sensor to a far lower gain than any non-zero value, which made 0 EV the darkest stop
-    // on the ruler and left a non-zero default as the only workaround. Shape the response curve
-    // instead, which is a pixel mapping and therefore independent of metering.
-    private static final float[] TONE_CURVE_X = {0f, 0.25f, 0.5f, 0.75f, 1f};
-    private static final float[] TONE_CURVE_Y = {0f, 0.30f, 0.62f, 0.84f, 1f};
-
+    // TONEMAP_MODE_HIGH_QUALITY compresses midtones to protect highlights, which reads flat
+    // next to the stock camera and adds latency a 30fps recording path cannot afford.
+    // A custom CONTRAST_CURVE was tried as well: the HAL reports the mode back but the image
+    // does not change, so the curve is not actually applied on this device.
     private void applyToneMap(CaptureRequest.Builder target) {
         int[] toneModes = characteristics.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES);
         if (toneModes == null) return;
-        // A custom SDR curve must not be applied to an HLG10 session.
-        if (!settings.hdr()
-                && supportsToneMode(toneModes, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE)
-                && curvePointsAvailable()) {
-            target.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE);
-            float[] curve = interleavedCurve();
-            target.set(CaptureRequest.TONEMAP_CURVE, new TonemapCurve(curve, curve, curve));
-            return;
-        }
         if (supportsToneMode(toneModes, CaptureRequest.TONEMAP_MODE_FAST))
             target.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_FAST);
-    }
-
-    /** TonemapCurve expects one interleaved [x0,y0,x1,y1,...] array per colour channel. */
-    private static float[] interleavedCurve() {
-        float[] curve = new float[TONE_CURVE_X.length * 2];
-        for (int i = 0; i < TONE_CURVE_X.length; i++) {
-            curve[i * 2] = TONE_CURVE_X[i];
-            curve[i * 2 + 1] = TONE_CURVE_Y[i];
-        }
-        return curve;
-    }
-
-    private boolean curvePointsAvailable() {
-        Integer maximum = characteristics.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS);
-        return maximum != null && maximum >= TONE_CURVE_X.length;
     }
 
     private static boolean supportsToneMode(int[] modes,int wanted) {
@@ -524,7 +509,7 @@ final class CaptureEngine {
     private final Runnable exposureRamp=() -> {
         exposureRampScheduled=false;
         if(session==null || request==null) return;
-        int target=exposureIndex(exposureEv);
+        int target=targetExposureIndex();
         if(target==appliedExposureIndex) return;
         long now=SystemClock.elapsedRealtime(),elapsed=now-exposureStepAtMs;
         if(exposureStepAtMs!=0 && (elapsed<90 || !exposureSettled() && elapsed<240)) {
@@ -537,7 +522,7 @@ final class CaptureEngine {
         applyRequest(); submit();
         scheduleExposureRamp(90);
     };
-    void logExposure() { RcLog.i("exposure","targetEv="+exposureEv+" appliedEv="+(appliedExposureIndex*exposureStepEv())+" range="+minExposureEv()+".."+maxExposureEv()); }
+    void logExposure() { RcLog.i("exposure","uiEv="+exposureEv+" sentIndex="+appliedExposureIndex+" sentEv="+(appliedExposureIndex*exposureStepEv())+" range="+minExposureEv()+".."+maxExposureEv()); }
     void refreshCaptureControls() { stabilizationResultGeneration=-1; stabilizationResultFrames=0; applyRequest(); submit(); RcLog.i("camera", "dynamicFocus=" + settings.dynamicFocus() + " stabilizationMode=" + stabilizationMode()); }
     void toggleTorch() { if (!hasTorch()) return; torch = !torch; applyRequest(); submit(); RcLog.i("camera", "torch=" + torch); }
     void focus(float normalizedX, float normalizedY) {
