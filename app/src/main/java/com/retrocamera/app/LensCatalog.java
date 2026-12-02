@@ -50,6 +50,8 @@ final class LensCatalog {
         boolean physical;
         String parentLogicalId;
         boolean publiclyListed;
+        /** How many physical lenses this logical camera drives; 0 for a physical entry. */
+        int physicalCount;
         int facing = -1;
         float physicalFocalMm = -1f;
         float sensorWidthMm = -1f;
@@ -121,6 +123,7 @@ final class LensCatalog {
             } catch (Exception error) {
                 physicalIds = Collections.emptySet();
             }
+            logical.physicalCount = physicalIds.size();
 
             for (String physicalId : physicalIds) {
                 Lens member = new Lens();

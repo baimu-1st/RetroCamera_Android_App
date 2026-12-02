@@ -81,6 +81,8 @@ final class CaptureEngine {
     private long lastAeLogMs;
     private volatile long lastIso=-1;
     private volatile long lastExposureNs=-1;
+    /** Which physical lens the logical camera is currently streaming from, as reported by the HAL. */
+    private volatile String lastActivePhysicalId="-";
     // Camera vendors may timestamp encoded frames against either elapsedRealtime or nanoTime.
     // Choose the matching clock from the first encoded frame so AAC uses the same timebase.
     private volatile int videoClockMode;
@@ -92,6 +94,8 @@ final class CaptureEngine {
             Long exposureNs=result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
             if(iso!=null) lastIso=iso;
             if(exposureNs!=null) lastExposureNs=exposureNs;
+            String activePhysical = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID);
+            if(activePhysical!=null) lastActivePhysicalId=activePhysical;
             // Sampling the metering result tells us whether a dim preview comes from AE
             // choosing a low exposure or from the tone curve crushing the midtones.
             if(SystemClock.elapsedRealtime()-lastAeLogMs>=2000) {
@@ -140,7 +144,6 @@ final class CaptureEngine {
     private int sessionGeneration;
     private boolean opening;
     private boolean reopenAfterSave;
-    private boolean auxiliaryFailed;
     private boolean lensDiagnosticsDone;
     private List<LensCatalog.Lens> catalog;
     private List<LensCatalog.Lens> ladder = new ArrayList<>();
@@ -150,6 +153,11 @@ final class CaptureEngine {
     private static final float LENS_SWITCH_RATIO = 0.9f;
     /** Digital zoom ceiling offered to the user, whatever the sensor claims it can do. */
     private static final float MAX_GLOBAL_ZOOM = 15f;
+    /** Minimum gap between two lens swaps, so dragging across a boundary cannot thrash sessions. */
+    private static final long LENS_SWITCH_INTERVAL_MS = 700;
+    /** Lenses that opened but then failed to deliver frames are not tried again this run. */
+    private final java.util.Set<String> failedLensIds = new java.util.HashSet<>();
+    private long lastLensSwitchMs;
 
     CaptureEngine(Context context, TextureView preview, AppSettings settings, Listener listener) {
         this.context = context; this.preview = preview; this.settings = settings; this.listener = listener;
@@ -214,49 +222,65 @@ final class CaptureEngine {
         } catch (RuntimeException error) { return "n/a"; }
     }
     float minZoom() {
-        if (!ladder.isEmpty() && ladderBase > 0f) return ladder.get(0).equivalent35mm / ladderBase;
         float hardware=hardwareMinZoom(); return !front && hardware<=.75f ? .6f : hardware;
     }
     float hardwareMaxZoom() { if (characteristics == null) return 1f; Range<Float> r = android.os.Build.VERSION.SDK_INT < 30 ? null : characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE); if (r != null) return r.getUpper(); Float z = characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM); return z == null ? 1f : z; }
     float maxZoom() {
-        if (!ladder.isEmpty() && ladderBase > 0f) {
-            LensCatalog.Lens last = ladder.get(ladder.size()-1);
-            float upper = last.zoomRange == null ? 10f : last.zoomRange.getUpper();
-            return Math.min(MAX_GLOBAL_ZOOM, last.equivalent35mm / ladderBase * upper);
-        }
         float hardware=hardwareMaxZoom(); return !front && !settings.hdr() && hardware>=10f ? 15f : Math.min(15f,hardware);
     }
-    /**
-     * Zoom expressed in the active lens's own ratio. The UI works in 35mm-equivalent multiples so a
-     * label like 3.2x keeps its meaning when the physical lens changes underneath (R-33).
-     */
-    private float lensZoom() {
-        if (activeLens == null || activeLens.equivalent35mm <= 0f || ladderBase <= 0f) return zoom;
-        return zoom * ladderBase / activeLens.equivalent35mm;
-    }
     private float cameraZoomRatio() {
-        return Math.max(hardwareMinZoom(), Math.min(lensZoom(), hardwareMaxZoom()));
+        float hardwareMin=hardwareMinZoom();
+        if (!front && hardwareMin>.6f && hardwareMin<=.75f && zoom<1f)
+            return hardwareMin+(zoom-.6f)*(1f-hardwareMin)/.4f;
+        return Math.max(hardwareMin, Math.min(zoom, hardwareMaxZoom()));
     }
 
-    /** Rebuilds the lens ladder for the active facing. */
+    /** Builds the diagnostic ladder and picks the camera that will actually be opened. */
     private void prepareLadder() {
         if (catalog == null) catalog = LensCatalog.inspect(manager);
-        ladder = LensCatalog.ladder(catalog, front
-                ? CameraCharacteristics.LENS_FACING_FRONT : CameraCharacteristics.LENS_FACING_BACK);
-        if (ladder.isEmpty()) { ladderBase = 0f; return; }
-        // The second stage is the main camera on effectively every phone; use it as the 1x reference.
-        ladderBase = ladder.size() >= 2 ? ladder.get(1).equivalent35mm : ladder.get(0).equivalent35mm;
+        int facing = front ? CameraCharacteristics.LENS_FACING_FRONT : CameraCharacteristics.LENS_FACING_BACK;
+        ladder = LensCatalog.ladder(catalog, facing);
+        ladderBase = 0f;
+        if (!ladder.isEmpty())
+            ladderBase = ladder.size() >= 2 ? ladder.get(1).equivalent35mm : ladder.get(0).equivalent35mm;
+        StringBuilder text = new StringBuilder();
+        for (LensCatalog.Lens lens : ladder) {
+            if (text.length() > 0) text.append(", ");
+            text.append(formatMm(lens.equivalent35mm)).append("mm@id").append(lens.cameraId);
+        }
+        RcLog.i("lens", "ladder stages=" + ladder.size() + (text.length() == 0 ? " (empty)" : " [" + text + "]"));
     }
 
-    /** Lens whose native field of view serves the requested zoom best. */
-    private LensCatalog.Lens lensForZoom(float globalZoom) {
-        if (ladder.isEmpty() || ladderBase <= 0f) return null;
-        for (int i = ladder.size() - 1; i >= 1; i--) {
-            float switchIn = ladder.get(i).equivalent35mm / ladderBase * LENS_SWITCH_RATIO;
-            if (globalZoom >= switchIn) return ladder.get(i);
-        }
-        return ladder.get(0);
+    private static String formatMm(float value) {
+        return String.format(java.util.Locale.US, "%.1f", value);
     }
+
+    /**
+     * The camera actually opened. A logical camera driving several physical lenses is preferred:
+     * vendor HALs generally only allow streaming through the logical camera, and pick the physical
+     * lens themselves as the zoom ratio changes. Opening a physical lens directly can succeed for a
+     * single frame and then die — measured on 2210132C, id=4 reports a session then device error 4 —
+     * so physical entries are only a last resort.
+     */
+    private LensCatalog.Lens primaryLens() {
+        if (catalog == null) return null;
+        int facing = front ? CameraCharacteristics.LENS_FACING_FRONT : CameraCharacteristics.LENS_FACING_BACK;
+        LensCatalog.Lens best = null;
+        for (LensCatalog.Lens lens : catalog) {
+            if (lens.physical) continue;
+            if (lens.facing != facing) continue;
+            if (!lens.describedOk || lens.largestRecordSize == null) continue;
+            if (failedLensIds.contains(lens.cameraId)) continue;
+            if (best == null
+                    || lens.physicalCount > best.physicalCount
+                    || (lens.physicalCount == best.physicalCount && lens.publiclyListed && !best.publiclyListed)) {
+                best = lens;
+            }
+        }
+        return best;
+    }
+
+    private void openLensSelection() { }
     boolean stabilizationAvailable() { int[] modes=characteristics==null?null:characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES); return modes!=null && Arrays.stream(modes).anyMatch(m -> m==CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON || android.os.Build.VERSION.SDK_INT>=33 && m==CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION); }
     boolean previewStabilizationAvailable() { int[] modes=characteristics==null?null:characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES); return android.os.Build.VERSION.SDK_INT>=33 && modes!=null && Arrays.stream(modes).anyMatch(m -> m==CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION); }
     private int stabilizationMode() {
@@ -308,13 +332,13 @@ final class CaptureEngine {
             front = frontRequested; cameraId = null;
             settings.activeCamera(front);
             prepareLadder();
-            LensCatalog.Lens target = lensForZoom(zoom);
+            LensCatalog.Lens target = primaryLens();
             if (target != null) {
                 cameraId = target.cameraId;
                 characteristics = manager.getCameraCharacteristics(cameraId);
                 activeLens = target;
-                RcLog.i("lens", "selected id=" + cameraId + " equiv=" + target.equivalent35mm
-                        + "mm for zoom=" + zoom + "x of " + ladder.size() + " stage(s)");
+                RcLog.i("lens", "capture id=" + cameraId + " equiv=" + formatMm(target.equivalent35mm)
+                        + "mm physical=" + target.physicalCount + " zoom=" + zoom + "x");
             } else {
                 // Ladder unavailable: fall back to the first camera of the requested facing.
                 for (String id : manager.getCameraIdList()) {
@@ -346,15 +370,26 @@ final class CaptureEngine {
             RcLog.i("camera", "opening id=" + cameraId + " front=" + front + " size=" + size + " fps=" + fps + " zoom=" + zoom + " hdr=" + settings.hdr() + " hevc=" + settings.hevc());
             manager.openCamera(cameraId, new CameraDevice.StateCallback() {
                 @Override public void onOpened(CameraDevice device) { if(generation!=openGeneration) { device.close(); return; } opening = false; camera = device; createSession(); }
-                @Override public void onDisconnected(CameraDevice device) { device.close(); if(generation!=openGeneration) return; opening=false; RcLog.w("camera", "disconnected " + cameraId); camera = null; if (tryFallbackAuxiliary()) return; interrupt("相机被其他应用占用"); }
-                @Override public void onError(CameraDevice device, int error) { device.close(); if(generation!=openGeneration) return; opening=false; RcLog.e("camera", "device error=" + error, null); camera = null; if (tryFallbackAuxiliary()) return; interrupt("相机发生错误（" + error + "）"); }
+                @Override public void onDisconnected(CameraDevice device) { device.close(); if(generation!=openGeneration) return; opening=false; RcLog.w("camera", "disconnected " + cameraId); camera = null; if (retryWithoutActiveLens()) return; interrupt("相机被其他应用占用"); }
+                @Override public void onError(CameraDevice device, int error) { device.close(); if(generation!=openGeneration) return; opening=false; RcLog.e("camera", "device error=" + error, null); camera = null; if (retryWithoutActiveLens()) return; interrupt("相机发生错误（" + error + "）"); }
             }, main);
-        } catch (Exception error) { opening=false; RcLog.e("camera", "open failed", error); if (tryFallbackAuxiliary()) return; listener.onError("无法打开相机：" + error.getMessage()); }
+        } catch (Exception error) { opening=false; RcLog.e("camera", "open failed", error); if (retryWithoutActiveLens()) return; listener.onError("无法打开相机：" + error.getMessage()); }
     }
 
-    private boolean tryFallbackAuxiliary() {
-        if(front || auxiliaryFailed || "0".equals(cameraId)) return false;
-        auxiliaryFailed=true; RcLog.w("camera","auxiliary camera unavailable; retrying public rear camera"); open(false); return true;
+    /**
+     * A lens can open and then die moments later — some vendor HALs allow standalone access to a
+     * lens that is not meant to deliver streams on its own. Blacklist it and continue on another
+     * stage rather than leaving a dead preview (R-35).
+     */
+    private boolean retryWithoutActiveLens() {
+        if (activeLens == null || ladder.size() < 2) return false;
+        if (!failedLensIds.add(activeLens.cameraId)) return false;
+        RcLog.w("lens", "lens id=" + activeLens.cameraId + " (" + activeLens.equivalent35mm
+                + "mm) failed to deliver frames; blacklisting for this run");
+        zoom = Math.max(minZoom(), Math.min(maxZoom(), 1f));
+        if (primaryLens() == null) return false;
+        main.postDelayed(() -> open(front), 200);
+        return true;
     }
 
     private void chooseQuality() {
@@ -577,24 +612,19 @@ final class CaptureEngine {
         float next = Math.max(minZoom(), Math.min(maxZoom(), value));
         if (Math.abs(next-zoom)<.0005f) return;
         zoom = next;
-        // While idle, crossing into another lens's range swaps the physical camera (R-32). During
-        // pre-capture or recording the lens stays put and the extra reach is digital only (R-31).
-        LensCatalog.Lens wanted = lensForZoom(zoom);
-        if (wanted != null && wanted != activeLens && !running && !opening) {
-            RcLog.i("zoom","lens switch zoom="+zoom+" -> id="+wanted.cameraId
-                    +" equiv="+wanted.equivalent35mm+"mm (was "+(activeLens==null?"-":activeLens.cameraId)+")");
-            open(front);
-            return;
-        }
-        if(mirrorInput!=null) mirrorInput.setExtraZoom(lensZoom()/Math.max(1f,hardwareMaxZoom()));
+        // Zoom is purely a zoom-ratio change on the active camera. The physical lens is chosen by
+        // the HAL inside the logical camera, so no session rebuild happens here and dragging never
+        // stalls the preview. During capture the ratio is simply held (R-31).
+        if(mirrorInput!=null) mirrorInput.setExtraZoom(zoom/Math.max(1f,hardwareMaxZoom()));
         applyRequest(); submit();
         long now=SystemClock.elapsedRealtime();
         if(now-lastZoomLogMs>=250 || Math.abs(zoom-minZoom())<.001f || Math.abs(zoom-maxZoom())<.001f) {
             logZoom(); lastZoomLogMs=now;
         }
     }
-    void logZoom() { RcLog.i("zoom","display="+zoom+" lensId="+(activeLens==null?"-":activeLens.cameraId)
-            +" camera="+cameraZoomRatio()+" extra="+Math.max(1f,lensZoom()/Math.max(1f,hardwareMaxZoom()))); }
+    void logZoom() { RcLog.i("zoom","display="+zoom+" camera="+cameraZoomRatio()
+            +" cameraId="+(activeLens==null?"-":activeLens.cameraId)
+            +" activePhysical="+lastActivePhysicalId); }
     void setExposureEv(float value) {
         if (!exposureAvailable() || request==null) return;
         int step=exposureIndex(value);

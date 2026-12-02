@@ -36,6 +36,7 @@ public final class MainActivity extends Activity implements CaptureEngine.Listen
     private static final int PERMISSIONS = 42;
     private enum State { IDLE, PRE, RECORDING, SAVING }
     private State state = State.IDLE;
+    private float probeZoom = -1f;
     private AppSettings settings;
     private CaptureEngine engine;
     private FrameLayout root;
@@ -77,6 +78,9 @@ public final class MainActivity extends Activity implements CaptureEngine.Listen
         configureSystemBars();
         settings = new AppSettings(this);
         autoPrePending=settings.autoPreCapture();
+        // Dev-only: lets a test run open straight at a given zoom, e.g.
+        //   adb shell am start -n com.retrocamera.app.dev/com.retrocamera.app.MainActivity --ef probeZoom 3.5
+        if (BuildConfig.DEBUG) probeZoom = getIntent().getFloatExtra("probeZoom", -1f);
         buildUi();
         if (hasCameraPermission()) initCamera(); else requestPermissions(new String[]{Manifest.permission.CAMERA,Manifest.permission.RECORD_AUDIO}, PERMISSIONS);
         RcLog.i("activity", "created sdk=" + android.os.Build.VERSION.SDK_INT + " device=" + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL);
@@ -456,7 +460,7 @@ public final class MainActivity extends Activity implements CaptureEngine.Listen
     @Override public void onSaved(Uri uri) { lastUri=uri; state=State.IDLE; updateUi(); if(hasWindowFocus() && preview.isAvailable()) engine.ensureOpen(front); toast("视频已保存到 RetroCamera"); }
     @Override public void onDiscarded() { state=State.IDLE; updateUi(); if(hasWindowFocus() && preview.isAvailable()) engine.ensureOpen(front); }
     @Override public void onAudioUnavailable() { toast("麦克风暂不可用，画面继续录制"); }
-    @Override public void onCameraReady() { updateUi(); updatePreviewMirror(); preview.post(()->{maybeShowFirstRunHelp(); maybeStartAutoPreCapture();}); }
+    @Override public void onCameraReady() { if (probeZoom > 0f && engine != null) { float z = probeZoom; probeZoom = -1f; RcLog.i("probe", "applying probeZoom=" + z); engine.zoomTo(z); } updateUi(); updatePreviewMirror(); preview.post(()->{maybeShowFirstRunHelp(); maybeStartAutoPreCapture();}); }
     @Override public void onSettingsAdjusted(String message) { toast(message); updateUi(); }
     private void toast(String value) { Toast.makeText(this,value,Toast.LENGTH_SHORT).show(); }
 }
