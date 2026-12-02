@@ -19,7 +19,7 @@ final class ZoomBarView extends View {
     private final List<Float> presets=new ArrayList<>();
     private final float density,scaledDensity;
     private Listener listener;
-    private float min=1f,max=10f,current=1f,downX,downProgress;
+    private float min=1f,max=10f,current=1f,downX,downY,downProgress;
     private boolean dragging;
     private boolean vertical;
 
@@ -114,12 +114,16 @@ final class ZoomBarView extends View {
     @Override public boolean onTouchEvent(MotionEvent event) {
         if(listener==null) return super.onTouchEvent(event);
         switch(event.getActionMasked()) {
-            case MotionEvent.ACTION_DOWN: downX=event.getX(); downProgress=progress(current); dragging=false; return true;
+            case MotionEvent.ACTION_DOWN: downX=event.getX(); downY=event.getY(); downProgress=progress(current); dragging=false; return true;
             case MotionEvent.ACTION_MOVE:
-                if(Math.abs(event.getX()-downX)>5*density) {
+                // The dial is drawn smallest at the start of its axis: left when horizontal, top
+                // when vertical. Dragging towards the far end must therefore magnify, otherwise
+                // the movement fights the scale the user is looking at.
+                float delta = vertical ? event.getY()-downY : event.getX()-downX;
+                float travel = Math.max(1f, vertical ? getHeight() : getWidth());
+                if(Math.abs(delta)>5*density) {
                     dragging=true;
-                    // Moving the finger left advances the dial and increases magnification.
-                    listener.onZoom(zoomAt(downProgress-(event.getX()-downX)/(520*density)),true);
+                    listener.onZoom(zoomAt(downProgress+delta/(travel*1.2f)),true);
                 }
                 return true;
             case MotionEvent.ACTION_UP:
