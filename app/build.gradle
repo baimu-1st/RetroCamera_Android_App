@@ -17,7 +17,7 @@ android {
         applicationId 'com.retrocamera.app'
         minSdk 29
         targetSdk 34
-        versionCode 38
+        versionCode 39
         versionName '2.0.0'
         manifestPlaceholders = [appLabel: 'RetroCamera']
     }

@@ -38,6 +38,7 @@ import android.view.TextureView;
 
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
@@ -141,6 +142,14 @@ final class CaptureEngine {
     private boolean reopenAfterSave;
     private boolean auxiliaryFailed;
     private boolean lensDiagnosticsDone;
+    private List<LensCatalog.Lens> catalog;
+    private List<LensCatalog.Lens> ladder = new ArrayList<>();
+    private float ladderBase;
+    private LensCatalog.Lens activeLens;
+    /** A lens is switched in slightly before its native field of view is actually reached. */
+    private static final float LENS_SWITCH_RATIO = 0.9f;
+    /** Digital zoom ceiling offered to the user, whatever the sensor claims it can do. */
+    private static final float MAX_GLOBAL_ZOOM = 15f;
 
     CaptureEngine(Context context, TextureView preview, AppSettings settings, Listener listener) {
         this.context = context; this.preview = preview; this.settings = settings; this.listener = listener;
@@ -196,14 +205,57 @@ final class CaptureEngine {
     }
     long cachedDurationUs() { return samples == null ? 0 : samples.cachedDurationUs(); }
     private float hardwareMinZoom() { if (characteristics == null || android.os.Build.VERSION.SDK_INT < 30) return 1f; Range<Float> r = characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE); return r == null ? 1f : r.getLower(); }
-    float minZoom() { float hardware=hardwareMinZoom(); return !front && hardware<=.75f ? .6f : hardware; }
+    private String minFrameDurationUs(int width,int height) {
+        try {
+            android.hardware.camera2.params.StreamConfigurationMap map=characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+            if (map == null) return "n/a";
+            long ns = map.getOutputMinFrameDuration(MediaCodec.class, new Size(width,height));
+            return ns <= 0 ? "n/a" : String.valueOf(ns);
+        } catch (RuntimeException error) { return "n/a"; }
+    }
+    float minZoom() {
+        if (!ladder.isEmpty() && ladderBase > 0f) return ladder.get(0).equivalent35mm / ladderBase;
+        float hardware=hardwareMinZoom(); return !front && hardware<=.75f ? .6f : hardware;
+    }
     float hardwareMaxZoom() { if (characteristics == null) return 1f; Range<Float> r = android.os.Build.VERSION.SDK_INT < 30 ? null : characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE); if (r != null) return r.getUpper(); Float z = characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM); return z == null ? 1f : z; }
-    float maxZoom() { float hardware=hardwareMaxZoom(); return !front && !settings.hdr() && hardware>=10f ? 15f : Math.min(15f,hardware); }
+    float maxZoom() {
+        if (!ladder.isEmpty() && ladderBase > 0f) {
+            LensCatalog.Lens last = ladder.get(ladder.size()-1);
+            float upper = last.zoomRange == null ? 10f : last.zoomRange.getUpper();
+            return Math.min(MAX_GLOBAL_ZOOM, last.equivalent35mm / ladderBase * upper);
+        }
+        float hardware=hardwareMaxZoom(); return !front && !settings.hdr() && hardware>=10f ? 15f : Math.min(15f,hardware);
+    }
+    /**
+     * Zoom expressed in the active lens's own ratio. The UI works in 35mm-equivalent multiples so a
+     * label like 3.2x keeps its meaning when the physical lens changes underneath (R-33).
+     */
+    private float lensZoom() {
+        if (activeLens == null || activeLens.equivalent35mm <= 0f || ladderBase <= 0f) return zoom;
+        return zoom * ladderBase / activeLens.equivalent35mm;
+    }
     private float cameraZoomRatio() {
-        float hardwareMin=hardwareMinZoom();
-        if (!front && hardwareMin>.6f && hardwareMin<=.75f && zoom<1f)
-            return hardwareMin+(zoom-.6f)*(1f-hardwareMin)/.4f;
-        return zoom;
+        return Math.max(hardwareMinZoom(), Math.min(lensZoom(), hardwareMaxZoom()));
+    }
+
+    /** Rebuilds the lens ladder for the active facing. */
+    private void prepareLadder() {
+        if (catalog == null) catalog = LensCatalog.inspect(manager);
+        ladder = LensCatalog.ladder(catalog, front
+                ? CameraCharacteristics.LENS_FACING_FRONT : CameraCharacteristics.LENS_FACING_BACK);
+        if (ladder.isEmpty()) { ladderBase = 0f; return; }
+        // The second stage is the main camera on effectively every phone; use it as the 1x reference.
+        ladderBase = ladder.size() >= 2 ? ladder.get(1).equivalent35mm : ladder.get(0).equivalent35mm;
+    }
+
+    /** Lens whose native field of view serves the requested zoom best. */
+    private LensCatalog.Lens lensForZoom(float globalZoom) {
+        if (ladder.isEmpty() || ladderBase <= 0f) return null;
+        for (int i = ladder.size() - 1; i >= 1; i--) {
+            float switchIn = ladder.get(i).equivalent35mm / ladderBase * LENS_SWITCH_RATIO;
+            if (globalZoom >= switchIn) return ladder.get(i);
+        }
+        return ladder.get(0);
     }
     boolean stabilizationAvailable() { int[] modes=characteristics==null?null:characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES); return modes!=null && Arrays.stream(modes).anyMatch(m -> m==CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON || android.os.Build.VERSION.SDK_INT>=33 && m==CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION); }
     boolean previewStabilizationAvailable() { int[] modes=characteristics==null?null:characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES); return android.os.Build.VERSION.SDK_INT>=33 && modes!=null && Arrays.stream(modes).anyMatch(m -> m==CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION); }
@@ -255,33 +307,34 @@ final class CaptureEngine {
             closeCamera();
             front = frontRequested; cameraId = null;
             settings.activeCamera(front);
-            float bestMin=Float.MAX_VALUE;
-            for (String id : manager.getCameraIdList()) {
-                CameraCharacteristics c = manager.getCameraCharacteristics(id);
-                Integer facing = c.get(CameraCharacteristics.LENS_FACING);
-                Range<Float> range=android.os.Build.VERSION.SDK_INT<30?null:c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
-                RcLog.i("capability","camera id="+id+" facing="+facing+" zoom="+range+" physical="+c.getPhysicalCameraIds());
-                if (facing != null && facing == (front ? CameraCharacteristics.LENS_FACING_FRONT : CameraCharacteristics.LENS_FACING_BACK)) {
-                    float candidateMin=range==null?1f:range.getLower();
-                    if (cameraId==null || !front && candidateMin<bestMin) { cameraId = id; characteristics = c; bestMin=candidateMin; }
+            prepareLadder();
+            LensCatalog.Lens target = lensForZoom(zoom);
+            if (target != null) {
+                cameraId = target.cameraId;
+                characteristics = manager.getCameraCharacteristics(cameraId);
+                activeLens = target;
+                RcLog.i("lens", "selected id=" + cameraId + " equiv=" + target.equivalent35mm
+                        + "mm for zoom=" + zoom + "x of " + ladder.size() + " stage(s)");
+            } else {
+                // Ladder unavailable: fall back to the first camera of the requested facing.
+                for (String id : manager.getCameraIdList()) {
+                    CameraCharacteristics c = manager.getCameraCharacteristics(id);
+                    Integer facing = c.get(CameraCharacteristics.LENS_FACING);
+                    if (facing != null && facing == (front ? CameraCharacteristics.LENS_FACING_FRONT
+                            : CameraCharacteristics.LENS_FACING_BACK)) {
+                        cameraId = id; characteristics = c; break;
+                    }
                 }
-            }
-            if (!front && !auxiliaryFailed && android.os.Build.VERSION.SDK_INT>=30 && android.os.Build.MANUFACTURER.equalsIgnoreCase("Xiaomi")) {
-                for (String hiddenId : new String[]{"2","3","4","5"}) {
-                    try {
-                        CameraCharacteristics c=manager.getCameraCharacteristics(hiddenId);
-                        Range<Float> range=c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
-                        RcLog.i("capability","auxiliary id="+hiddenId+" facing="+c.get(CameraCharacteristics.LENS_FACING)+" zoom="+range+" physical="+c.getPhysicalCameraIds());
-                        if(range!=null && range.getLower()<bestMin && c.get(CameraCharacteristics.LENS_FACING)==CameraCharacteristics.LENS_FACING_BACK) {
-                            android.hardware.camera2.params.StreamConfigurationMap map=c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
-                            if(map!=null && Arrays.asList(map.getOutputSizes(MediaCodec.class)).contains(new Size(1920,1080))) {
-                                cameraId=hiddenId; characteristics=c; bestMin=range.getLower();
-                            }
-                        }
-                    } catch (Exception unavailable) { RcLog.i("capability","auxiliary id="+hiddenId+" inaccessible"); }
-                }
+                activeLens = null;
+                RcLog.w("lens", "no usable ladder; fallback id=" + cameraId);
             }
             if (cameraId == null) throw new IllegalStateException("Requested camera unavailable");
+            // What the platform actually offers for frame rate, so a 60fps request can be checked
+            // against reality instead of assumed.
+            Range<Integer>[] declaredRanges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+            RcLog.i("capability", "fpsRanges=" + Arrays.toString(declaredRanges)
+                    + " minFrameNs1080=" + minFrameDurationUs(1920,1080)
+                    + " minFrameNs4k=" + minFrameDurationUs(3840,2160));
             chooseQuality();
             RcLog.i("capability","available qualities="+Arrays.toString(availableQualities()));
             zoom = Math.max(minZoom(), Math.min(maxZoom(), zoom));
@@ -524,14 +577,24 @@ final class CaptureEngine {
         float next = Math.max(minZoom(), Math.min(maxZoom(), value));
         if (Math.abs(next-zoom)<.0005f) return;
         zoom = next;
-        if(mirrorInput!=null) mirrorInput.setExtraZoom(zoom/Math.max(1f,hardwareMaxZoom()));
+        // While idle, crossing into another lens's range swaps the physical camera (R-32). During
+        // pre-capture or recording the lens stays put and the extra reach is digital only (R-31).
+        LensCatalog.Lens wanted = lensForZoom(zoom);
+        if (wanted != null && wanted != activeLens && !running && !opening) {
+            RcLog.i("zoom","lens switch zoom="+zoom+" -> id="+wanted.cameraId
+                    +" equiv="+wanted.equivalent35mm+"mm (was "+(activeLens==null?"-":activeLens.cameraId)+")");
+            open(front);
+            return;
+        }
+        if(mirrorInput!=null) mirrorInput.setExtraZoom(lensZoom()/Math.max(1f,hardwareMaxZoom()));
         applyRequest(); submit();
         long now=SystemClock.elapsedRealtime();
         if(now-lastZoomLogMs>=250 || Math.abs(zoom-minZoom())<.001f || Math.abs(zoom-maxZoom())<.001f) {
             logZoom(); lastZoomLogMs=now;
         }
     }
-    void logZoom() { RcLog.i("zoom","display="+zoom+" camera="+Math.max(hardwareMinZoom(),Math.min(cameraZoomRatio(),hardwareMaxZoom()))+" extra="+Math.max(1f,zoom/hardwareMaxZoom())); }
+    void logZoom() { RcLog.i("zoom","display="+zoom+" lensId="+(activeLens==null?"-":activeLens.cameraId)
+            +" camera="+cameraZoomRatio()+" extra="+Math.max(1f,lensZoom()/Math.max(1f,hardwareMaxZoom()))); }
     void setExposureEv(float value) {
         if (!exposureAvailable() || request==null) return;
         int step=exposureIndex(value);

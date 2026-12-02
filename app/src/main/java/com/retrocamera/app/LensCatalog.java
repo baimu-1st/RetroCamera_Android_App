@@ -103,7 +103,13 @@ final class LensCatalog {
                 continue;
             }
 
-            Lens logical = describe(characteristics);
+            Lens logical;
+            try {
+                logical = describe(characteristics);
+            } catch (RuntimeException error) {
+                RcLog.w("lens", "id=" + id + " describe failed: " + error.getClass().getSimpleName());
+                continue;
+            }
             logical.cameraId = id;
             logical.physical = false;
             logical.publiclyListed = publicIds.contains(id);
@@ -145,28 +151,37 @@ final class LensCatalog {
         return lenses;
     }
 
+    /**
+     * Reads one characteristic defensively. Vendor metadata for ids that are not meant for public
+     * use can be inconsistent — some report a key that then fails to materialise, so a single bad
+     * read must not take down the whole inventory (R-35).
+     */
+    private static <T> T safeGet(CameraCharacteristics characteristics, CameraCharacteristics.Key<T> key) {
+        if (characteristics == null) return null;
+        try {
+            return characteristics.get(key);
+        } catch (RuntimeException error) {
+            return null;
+        }
+    }
+
     private static Lens describe(CameraCharacteristics characteristics) {
         Lens lens = new Lens();
         lens.describedOk = true;
 
-        Integer facing = characteristics.get(CameraCharacteristics.LENS_FACING);
+        Integer facing = safeGet(characteristics, CameraCharacteristics.LENS_FACING);
         lens.facing = facing == null ? -1 : facing;
 
-        float[] focals = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+        float[] focals = safeGet(characteristics, CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
         if (focals != null && focals.length > 0) lens.physicalFocalMm = focals[0];
 
-        SizeF sensor = characteristics.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+        SizeF sensor = safeGet(characteristics, CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
         if (sensor != null) {
             lens.sensorWidthMm = sensor.getWidth();
             lens.sensorHeightMm = sensor.getHeight();
         }
 
-        Float vendor = null;
-        try {
-            vendor = characteristics.get(VENDOR_EQUIV_FOCAL);
-        } catch (Exception ignored) {
-            // Key is vendor specific; absence is expected on other brands.
-        }
+        Float vendor = safeGet(characteristics, VENDOR_EQUIV_FOCAL);
         if (vendor != null && vendor > 0f) {
             lens.equivalent35mm = vendor;
             lens.focalSource = "vendor";
@@ -181,11 +196,16 @@ final class LensCatalog {
         }
 
         if (Build.VERSION.SDK_INT >= 30) {
-            lens.zoomRange = characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+            lens.zoomRange = safeGet(characteristics, CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
         }
 
-        StreamConfigurationMap map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
-        Size[] recordSizes = map == null ? null : map.getOutputSizes(MediaCodec.class);
+        StreamConfigurationMap map = safeGet(characteristics, CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+        Size[] recordSizes = null;
+        try {
+            recordSizes = map == null ? null : map.getOutputSizes(MediaCodec.class);
+        } catch (RuntimeException error) {
+            recordSizes = null;
+        }
         if (recordSizes != null && recordSizes.length > 0) {
             Size largest = recordSizes[0];
             for (Size candidate : recordSizes) {
@@ -195,7 +215,7 @@ final class LensCatalog {
             lens.largestRecordSize = largest;
         }
 
-        Float minFocus = characteristics.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+        Float minFocus = safeGet(characteristics, CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
         lens.minFocusDistance = minFocus == null ? -1f : minFocus;
 
         return lens;
@@ -218,7 +238,7 @@ final class LensCatalog {
                     + (lens.openable == null ? "" : " openable=" + (lens.openable ? "yes" : "no")));
         }
         for (int facing : new int[]{CameraCharacteristics.LENS_FACING_BACK, CameraCharacteristics.LENS_FACING_FRONT}) {
-            List<Lens> ladder = provisionalLadder(lenses, facing);
+            List<Lens> ladder = ladder(lenses, facing);
             StringBuilder text = new StringBuilder();
             for (Lens lens : ladder) {
                 if (text.length() > 0) text.append(", ");
@@ -230,36 +250,45 @@ final class LensCatalog {
     }
 
     /**
-     * Provisional ladder: usable lenses of one facing, sorted by equivalent focal length, with
-     * near-duplicates collapsed. Kept separate from the capture path until the numbers are
-     * confirmed on device.
+     * Builds the usable ladder for one facing: every described lens that can produce a normal
+     * video stream, sorted by equivalent focal length, near-duplicates collapsed.
+     *
+     * <p>When the same physical lens is reachable through several ids, the one that is easiest to
+     * rely on wins: a publicly listed id first, then a physical member, then a vendor-hidden id.
      */
-    static List<Lens> provisionalLadder(List<Lens> lenses, int facing) {
+    static List<Lens> ladder(List<Lens> lenses, int facing) {
         List<Lens> candidates = new ArrayList<>();
         for (Lens lens : lenses) {
-            if (lens.physical) continue;                 // logical entries only, for the first pass
             if (lens.facing != facing) continue;
             if (!lens.describedOk) continue;
-            if (lens.equivalent35mm <= 0f) continue;     // R-38: undeterminable focal length
-            if (lens.largestRecordSize == null) continue; // R-39: cannot produce a normal video stream
+            if (lens.equivalent35mm <= 0f) continue;      // R-38: undeterminable focal length
+            if (lens.largestRecordSize == null) continue; // R-39: cannot produce a normal stream
             candidates.add(lens);
         }
-        candidates.sort((a, b) -> Float.compare(a.equivalent35mm, b.equivalent35mm));
+        candidates.sort((a, b) -> {
+            int byFocal = Float.compare(a.equivalent35mm, b.equivalent35mm);
+            if (byFocal != 0) return byFocal;
+            return Integer.compare(entryRank(a), entryRank(b));
+        });
 
         List<Lens> ladder = new ArrayList<>();
         for (Lens lens : candidates) {
             Lens last = ladder.isEmpty() ? null : ladder.get(ladder.size() - 1);
             if (last != null && Math.abs(lens.equivalent35mm - last.equivalent35mm)
                     / last.equivalent35mm < SAME_LENS_RATIO) {
-                // Keep the entry that can zoom further; they are the same physical lens.
-                float incoming = lens.zoomRange == null ? 1f : lens.zoomRange.getUpper();
-                float kept = last.zoomRange == null ? 1f : last.zoomRange.getUpper();
-                if (incoming > kept) ladder.set(ladder.size() - 1, lens);
+                // Same lens through another id. The sort put the preferred entry first already.
                 continue;
             }
             ladder.add(lens);
         }
         return ladder;
+    }
+
+    /** Lower is preferred when two ids expose the same physical lens. */
+    private static int entryRank(Lens lens) {
+        if (lens.publiclyListed && !lens.physical) return 0;
+        if (lens.physical) return 1;
+        return 2;
     }
 
     /**
