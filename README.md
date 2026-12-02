@@ -1,6 +1,6 @@
 # RetroCamera Android 应用
 
-RetroCamera 是一款回溯录像相机。开始预拍摄后，应用只循环保留最近 10、15、30 或 60 秒的编码视频；看到精彩瞬间时再按录制，结束后将回溯段和正式录制段保存为一个 MP4。需求与验收用例见 [第一期需求](docs/requirements/REQUIREMENTS_V1.md)、[计时与缓存增补](docs/requirements/REQUIREMENTS_V1_1.md) 和 [v1.1 功能增补](docs/requirements/REQUIREMENTS_V1_2.md)。
+RetroCamera 是一款回溯录像相机。开始预拍摄后，应用只循环保留最近 10、15、30 或 60 秒的编码视频；看到精彩瞬间时再按录制，结束后将回溯段和正式录制段保存为一个 MP4。需求与验收用例见 [第一期需求](docs/requirements/REQUIREMENTS_V1.md)、[计时与缓存增补](docs/requirements/REQUIREMENTS_V1_1.md) 和 [v1.1 功能增补](docs/requirements/REQUIREMENTS_V1_2.md)；v2.0 起的规划见 [v2.0 需求](docs/requirements/REQUIREMENTS_V2.md)。
 
 当前试用版为 **v1.1.1**，最低 Android 10（API 29），优先在小米设备上验证。试用包为 `dist/RetroCamera-v1.1.1-release.apk`；设置页底部显示当前安装版本。
 
@@ -144,6 +144,7 @@ $env:JAVA_HOME='E:\Environment\java\java17'
 | [REQUIREMENTS_V1.md](docs/requirements/REQUIREMENTS_V1.md) | 第一期需求 R-01~R-24 与验收用例 UC-01~UC-41 |
 | [REQUIREMENTS_V1_1.md](docs/requirements/REQUIREMENTS_V1_1.md) | 计时显示与有界缓存规则 |
 | [REQUIREMENTS_V1_2.md](docs/requirements/REQUIREMENTS_V1_2.md) | 镜头独立设置与启动自动预拍摄 |
+| [REQUIREMENTS_V2.md](docs/requirements/REQUIREMENTS_V2.md) | v2.0：按初始焦距选择摄像头（拍摄中不切换物理镜头） |
 | [DEVICE_TEST_2026-09-21.md](docs/device-tests/DEVICE_TEST_2026-09-21.md) | 小米 12 首轮真机验证与时钟基线修复 |
 | [DEVICE_TEST_2026-09-22.md](docs/device-tests/DEVICE_TEST_2026-09-22.md) | 前置镜像成片、4K/H.265 与相册入口回归 |
 | [camera-ui-reference.html](docs/reference/camera-ui-reference.html) | 横竖屏交互参考单页（纯 JS 模拟，不调用摄像头） |
