@@ -17,8 +17,8 @@ android {
         applicationId 'com.retrocamera.app'
         minSdk 29
         targetSdk 34
-        versionCode 36
-        versionName '1.1.5'
+        versionCode 37
+        versionName '1.1.6'
     }
 
     signingConfigs {
