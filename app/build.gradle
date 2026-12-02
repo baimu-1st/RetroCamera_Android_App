@@ -17,8 +17,13 @@ android {
         applicationId 'com.retrocamera.app'
         minSdk 29
         targetSdk 34
-        versionCode 37
-        versionName '1.1.6'
+        versionCode 38
+        versionName '2.0.0'
+        manifestPlaceholders = [appLabel: 'RetroCamera']
+    }
+
+    buildFeatures {
+        buildConfig true
     }
 
     signingConfigs {
@@ -33,10 +38,26 @@ android {
     }
 
     buildTypes {
+        // A parallel development build that installs alongside the release app, so the
+        // shipped version keeps working while the next one is being built. Different
+        // applicationId means different data, different launcher entry, different log tag.
+        dev {
+            initWith release
+            applicationIdSuffix '.dev'
+            versionNameSuffix '-dev'
+            debuggable true
+            // initWith does not carry the signing config over reliably; state it explicitly so
+            // the dev build is installable rather than producing an unsigned APK.
+            signingConfig signingConfigs.debug
+            minifyEnabled false
+            manifestPlaceholders = [appLabel: 'RetroCamera Dev']
+            buildConfigField 'String', 'LOG_TAG', '"RetroCameraDev"'
+        }
         release {
             // Keep the existing on-device data while distributing a non-debuggable trial build.
             signingConfig signingConfigs.debug
             minifyEnabled false
+            buildConfigField 'String', 'LOG_TAG', '"RetroCamera"'
         }
     }
 

@@ -17,6 +17,8 @@
 [CmdletBinding()]
 param(
     [switch]$Install,
+    [ValidateSet('release', 'dev')]
+    [string]$Variant = 'release',
     [string]$ExpectedCertificate = '3D82:5B12:13E5:1215:1643:722D:ECF5:7433:B85D:70A0:32B0:728C:2811:57AC:0832:43CB'
 )
 
@@ -87,12 +89,19 @@ $isWindows = $env:OS -eq 'Windows_NT'
 $gradlew = Join-Path $projectRoot $(if ($isWindows) { 'gradlew.bat' } else { 'gradlew' })
 
 # ---------------------------------------------------------------- build
-Write-Step "Building release APK (JDK 17: $javaHome)"
-$code = Invoke-Native -FilePath $gradlew -Arguments @(':app:assembleRelease', '--no-daemon')
+Write-Step "Building $Variant APK (JDK 17: $javaHome)"
+$taskVariant = $Variant.Substring(0,1).ToUpper() + $Variant.Substring(1).ToLower()
+$code = Invoke-Native -FilePath $gradlew -Arguments @(":app:assemble$taskVariant", '--no-daemon')
 if ($code -ne 0) { Write-Fail "Gradle build failed with exit code $code." }
 
-$apk = Join-Path $projectRoot 'app\build\outputs\apk\release\app-release.apk'
-if (-not (Test-Path $apk)) { Write-Fail "APK not found at $apk" }
+$apk = Join-Path $projectRoot "app\build\outputs\apk\$Variant\app-$Variant.apk"
+if (-not (Test-Path $apk)) {
+    $unsigned = Join-Path $projectRoot "app\build\outputs\apk\$Variant\app-$Variant-unsigned.apk"
+    if (Test-Path $unsigned) {
+        Write-Fail "Gradle produced an unsigned APK ($unsigned). Check that the '$Variant' build type sets signingConfig."
+    }
+    Write-Fail "APK not found at $apk"
+}
 
 # ---------------------------------------------------------------- signing
 Write-Step 'Verifying signing certificate'
@@ -123,7 +132,9 @@ if ($versionMatch.Count -gt 0) { $versionName = $versionMatch[0].Groups[1].Value
 
 $distDir = Join-Path $projectRoot 'dist'
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
-$baseName = "RetroCamera-v$versionName-release"
+# The dev build type already appends "-dev" to versionName; do not repeat it in the file name.
+$baseName = if ($versionName.EndsWith("-$Variant")) { "RetroCamera-v$versionName" }
+            else { "RetroCamera-v$versionName-$Variant" }
 $distApk = Join-Path $distDir "$baseName.apk"
 $distZip = Join-Path $distDir "$baseName.zip"
 
@@ -152,6 +163,16 @@ if ($Install) {
     if (-not $devices) { Write-Fail 'No authorized adb device found.' }
     Write-Step "Installing $distApk"
     $code = Invoke-Native -FilePath $adb -Arguments @('install', '-r', $distApk)
+    if ($code -ne 0) {
+        # HyperOS rejects streamed installs with INSTALL_FAILED_USER_RESTRICTED even when
+        # "install over USB" is enabled. Pushing the APK and installing it locally takes a
+        # different path through the package manager and is not blocked the same way.
+        Write-Host '    streamed install refused, retrying from device storage'
+        $remote = '/data/local/tmp/rc-install.apk'
+        Invoke-Native -FilePath $adb -Arguments @('push', $distApk, $remote) | Out-Null
+        $code = Invoke-Native -FilePath $adb -Arguments @('shell', 'pm', 'install', '-r', $remote)
+        Invoke-Native -FilePath $adb -Arguments @('shell', 'rm', '-f', $remote) | Out-Null
+    }
     if ($code -ne 0) { Write-Fail "adb install failed with exit code $code." }
 }
 

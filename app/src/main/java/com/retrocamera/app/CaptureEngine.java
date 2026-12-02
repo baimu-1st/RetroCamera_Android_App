@@ -39,6 +39,7 @@ import android.view.TextureView;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 
 final class CaptureEngine {
     interface Listener { void onError(String message); void onSaved(Uri uri); void onDiscarded(); void onAudioUnavailable(); void onCameraReady(); void onSettingsAdjusted(String message); }
@@ -139,6 +140,7 @@ final class CaptureEngine {
     private boolean opening;
     private boolean reopenAfterSave;
     private boolean auxiliaryFailed;
+    private boolean lensDiagnosticsDone;
 
     CaptureEngine(Context context, TextureView preview, AppSettings settings, Listener listener) {
         this.context = context; this.preview = preview; this.settings = settings; this.listener = listener;
@@ -226,6 +228,29 @@ final class CaptureEngine {
 
     @SuppressLint("MissingPermission")
     void open(boolean frontRequested) {
+        // One-off inventory of every reachable camera. Runs once per process, before the real
+        // camera is opened, because probing a physical lens needs exclusive access. Its only
+        // effect on capture is a slightly later first frame; the results are logged so the real
+        // id-to-focal-length mapping can be confirmed before the zoom ladder relies on it.
+        if (!lensDiagnosticsDone) {
+            lensDiagnosticsDone = true;
+            opening = true;
+            try { closeCamera(); }
+            catch (Exception error) { RcLog.w("camera", "close before lens diagnostics failed: " + error.getClass().getSimpleName()); }
+            List<LensCatalog.Lens> lenses = LensCatalog.inspect(manager);
+            LensCatalog.logInventory(lenses);
+            LensCatalog.probeOpenable(manager, lenses, () -> main.post(() -> {
+                RcLog.i("lens", "diagnostics complete");
+                opening = false;
+                openInternal(frontRequested);
+            }));
+            return;
+        }
+        openInternal(frontRequested);
+    }
+
+    @SuppressLint("MissingPermission")
+    private void openInternal(boolean frontRequested) {
         try {
             closeCamera();
             front = frontRequested; cameraId = null;

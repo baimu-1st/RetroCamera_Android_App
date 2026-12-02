@@ -1,0 +1,21 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- Development build icon: same glyph as the release app, cool palette so the two
+         launcher entries are distinguishable at a glance. -->
+    <path android:fillColor="#12262B"
+        android:pathData="M24,0 H84 C97.3,0 108,10.7 108,24 V84 C108,97.3 97.3,108 84,108 H24 C10.7,108 0,97.3 0,84 V24 C0,10.7 10.7,0 24,0 Z"/>
+    <path android:fillColor="#1B3A42"
+        android:pathData="M18,48 C18,40.3 24.3,34 32,34 H76 C83.7,34 90,40.3 90,48 V72 C90,79.7 83.7,86 76,86 H32 C24.3,86 18,79.7 18,72 Z"/>
+    <path android:fillColor="#00000000" android:strokeColor="#E8F4F6"
+        android:strokeWidth="5" android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M20,47 C20,40 25,35 32,35 H36 L42,27 H66 L72,35 H76 C83,35 88,40 88,47 V73 C88,80 83,85 76,85 H32 C25,85 20,80 20,73 Z"/>
+    <path android:fillColor="#00000000" android:strokeColor="#6FC3D9"
+        android:strokeWidth="6" android:strokeLineCap="round"
+        android:pathData="M71,47 A21,21 0,1 1,37 46"/>
+    <path android:fillColor="#00000000" android:strokeColor="#6FC3D9"
+        android:strokeWidth="6" android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M37,36 L37,46 L47,44"/>
+    <path android:fillColor="#DDF0F4" android:pathData="M54,52 A7,7 0,1 0,54 66 A7,7 0,1 0,54 52 Z"/>
+    <path android:fillColor="#4FA3B8" android:pathData="M77,42 A3,3 0,1 0,77 48 A3,3 0,1 0,77 42 Z"/>
+</vector>
