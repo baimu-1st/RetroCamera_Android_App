@@ -470,6 +470,21 @@ public final class MainActivity extends Activity implements CaptureEngine.Listen
     @Override public void onAudioUnavailable() { toast("麦克风暂不可用，画面继续录制"); }
     @Override public void onCameraReady() { if (probeZoom > 0f && engine != null) { float z = probeZoom; probeZoom = -1f; RcLog.i("probe", "applying probeZoom=" + z); engine.zoomTo(z); } if (probeSweep != null && engine != null) preview.post(this::advanceProbeSweep); updateUi(); updatePreviewMirror(); preview.post(()->{maybeShowFirstRunHelp(); maybeStartAutoPreCapture();}); }
 
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (!BuildConfig.DEBUG) return;
+        setIntent(intent);
+        // Lets a test inject another sweep into the running session, so two arrival paths at the
+        // same exposure stop can be compared without restarting the camera.
+        String sweep = intent.getStringExtra("probeSweep");
+        if (sweep != null && !sweep.isEmpty() && engine != null) {
+            probeSweep = sweep.split(",");
+            probeSweepStep = 0;
+            RcLog.i("probe", "sweep injected while running: " + sweep);
+            preview.post(this::advanceProbeSweep);
+        }
+    }
+
     /** Dev-only: applies the next exposure step in the sweep, 3.5s apart. */
     private void advanceProbeSweep() {
         if (probeSweep == null || probeSweepStep >= probeSweep.length || engine == null) return;

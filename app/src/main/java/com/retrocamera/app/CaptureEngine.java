@@ -651,15 +651,37 @@ final class CaptureEngine {
         if(session==null || request==null) return;
         int target=targetExposureIndex();
         if(target==appliedExposureIndex) return;
-        // Apply the target in one step. The previous implementation walked towards it in steps of
-        // two and waited for AE to settle between them; while dragging, the target kept moving and
-        // the walk raced with itself, leaving the sensor on an intermediate stop. That is what made
-        // "back to 0" look far brighter than 0. The HAL already smooths exposure changes itself.
+        if(target<appliedExposureIndex) {
+            // Moving down: the HAL keeps the gain it already holds unless the compensation first
+            // moves below the target. Measured at a fixed 20ms exposure, the same index 1 yields
+            // ISO 1624 arriving from above but 823 arriving from below. Overshoot one step, then
+            // settle back, which is enough to make metering recompute.
+            int overshoot=target-1;
+            Range<Integer> range=exposureRange();
+            if(range!=null) overshoot=Math.max(range.getLower(),overshoot);
+            appliedExposureIndex=overshoot;
+            observedExposureIndex=Integer.MIN_VALUE; observedAeState=-1;
+            exposureStepAtMs=SystemClock.elapsedRealtime();
+            applyRequest(); submit();
+            main.postDelayed(this::settleExposureTarget,90);
+            return;
+        }
         appliedExposureIndex=target;
         observedExposureIndex=Integer.MIN_VALUE; observedAeState=-1;
         exposureStepAtMs=SystemClock.elapsedRealtime();
         applyRequest(); submit();
     };
+
+    /** Second half of the downward move: back onto the stop the user actually chose. */
+    private void settleExposureTarget() {
+        if(session==null || request==null) return;
+        int target=targetExposureIndex();
+        if(appliedExposureIndex==target) return;
+        appliedExposureIndex=target;
+        observedExposureIndex=Integer.MIN_VALUE; observedAeState=-1;
+        exposureStepAtMs=SystemClock.elapsedRealtime();
+        applyRequest(); submit();
+    }
     private static String formatGains(android.hardware.camera2.params.RggbChannelVector gains) {
         if (gains == null) return "n/a";
         return String.format(java.util.Locale.US, "%.2f/%.2f/%.2f",
