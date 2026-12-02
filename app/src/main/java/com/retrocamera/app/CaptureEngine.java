@@ -70,6 +70,9 @@ final class CaptureEngine {
     private int observedAeState=-1;
     private long exposureStepAtMs;
     private boolean exposureRampScheduled;
+    /** Set when the ruler moved down far enough that the HAL's gain will not follow. */
+    private boolean exposureDropped;
+    private long lastExposureRebuildMs;
     private int stabilizationResultGeneration=-1;
     private int stabilizationResultFrames;
     private Size size = new Size(1920, 1080);
@@ -583,6 +586,25 @@ final class CaptureEngine {
     }
 
     /**
+     * Forces the AE to re-run metering at the current compensation. Used because this HAL's AE
+     * tracks compensation upwards but keeps a stale, much higher gain when it arrives from above.
+     */
+    /**
+     * Rebuilds the capture session so AE starts from a clean state. Needed because this HAL keeps
+     * a stale, much higher gain when metering compensation moves down: an identical request gives
+     * ISO 1673 arriving from above but 721 arriving from below, and neither re-submitting nor a
+     * precapture trigger makes it fall back.
+     */
+    private final Runnable exposureRebuild=() -> {
+        exposureDropped=false;
+        if(opening || session==null) return;
+        if(SystemClock.elapsedRealtime()-lastExposureRebuildMs<1200) return;
+        lastExposureRebuildMs=SystemClock.elapsedRealtime();
+        RcLog.i("exposure","rebuilding session to reset AE (iso was "+lastIso+")");
+        open(front);
+    };
+
+    /**
      * EDGE / NOISE_REDUCTION / SHADING all use 0 as their OFF constant, and a device that
      * supports every mode of the enum is allowed to advertise only [OFF]. TONEMAP does not
      * follow this rule (its 0 is CONTRAST_CURVE), so it keeps the explicit check above.
@@ -632,6 +654,9 @@ final class CaptureEngine {
         float selected=step*exposureStepEv();
         if (Math.abs(selected-exposureEv)<.001f) return;
         exposureEv=selected;
+        // A meaningful move down leaves the sensor on a gain the HAL will not give back.
+        // Two stops is the normal working range and does not trigger it; three or more does.
+        if (appliedExposureIndex - targetExposureIndex() >= 3) exposureDropped=true;
         scheduleExposureRamp(0);
     }
     private void scheduleExposureRamp(long delayMs) {
@@ -643,7 +668,20 @@ final class CaptureEngine {
         exposureRampScheduled=false;
         if(session==null || request==null) return;
         int target=targetExposureIndex();
-        if(target==appliedExposureIndex) return;
+        if(target==appliedExposureIndex) {
+            // This HAL's AE follows metering compensation upwards but keeps a stale, much higher
+            // gain when it arrives from above: the same request yields ISO 1698 coming down and
+            // 721 coming up. Neither a re-submit nor a precapture trigger makes it fall back, so
+            // the session has to be rebuilt to reset metering. Only done after a real drop, and
+            // rate limited so dragging the ruler does not flicker.
+            if(exposureDropped) {
+                // Debounced: wait until the drag has stopped so the rebuild happens once, not on
+                // every intermediate stop.
+                main.removeCallbacks(exposureRebuild);
+                main.postDelayed(exposureRebuild,650);
+            }
+            return;
+        }
         long now=SystemClock.elapsedRealtime(),elapsed=now-exposureStepAtMs;
         if(exposureStepAtMs!=0 && (elapsed<90 || !exposureSettled() && elapsed<240)) {
             scheduleExposureRamp(35); return;
