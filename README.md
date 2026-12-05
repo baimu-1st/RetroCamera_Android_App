@@ -2,11 +2,13 @@
 
 RetroCamera 是一款回溯录像相机。开始预拍摄后，应用只循环保留最近 10、15、30 或 60 秒的编码视频；看到精彩瞬间时再按录制，结束后将回溯段和正式录制段保存为一个 MP4。需求与验收用例见 [第一期需求](docs/requirements/REQUIREMENTS_V1.md)、[计时与缓存增补](docs/requirements/REQUIREMENTS_V1_1.md) 和 [v1.1 功能增补](docs/requirements/REQUIREMENTS_V1_2.md)；v2.0 起的规划见 [v2.0 需求](docs/requirements/REQUIREMENTS_V2.md)。
 
-当前试用版为 **v1.1.1**，最低 Android 10（API 29），优先在小米设备上验证。试用包为 `dist/RetroCamera-v1.1.1-release.apk`；设置页底部显示当前安装版本。
+当前正式试用版为 **v1.1.6**（`dist/RetroCamera-v1.1.6-release.apk`），最低 Android 10（API 29），优先在小米设备上验证；设置页底部显示当前安装版本。v2.0 起的镜头切换仍在 dev 通道验证，最新为 `dist/RetroCamera-v2.0.1-dev.apk`，与正式版包名不同（`com.retrocamera.app.dev`），可同时安装。
 
-v1.1.1 修正了取景与成片的锐度：此前只对色调映射、降噪、镜头阴影申请了高品质模式，唯独遗漏了边缘增强，锐化一直停在模板默认的 `EDGE_MODE_FAST`，与暗光下的大幅降噪叠加后画面明显发糊。现按设备能力申请 `EDGE_MODE_HIGH_QUALITY`，并在日志的 `image` 行增加 `edge=` 字段便于核对实际生效值。同时修正了「设备仅上报 OFF 即代表支持全部模式」这一 Camera2 约定，此前该类设备会漏掉高品质模式。
+v1.1.6 修正了曝光标尺：该机 HAL 把 `CONTROL_AE_EXPOSURE_COMPENSATION` 当作二值开关，补偿恰为 0 时增益会塌到非零值的约三分之一，导致标尺中点最暗。现在非负档位统一 +1 跳过这个坏值，序列保持严格递增，只在原处留一个两档缺口。自定义色调曲线与后 RAW 增益通道在同一设备上已实测无效，不再使用。
 
-此包使用 Release 构建、关闭调试标志，并沿用现有调试签名以便覆盖安装、保留原有设置；正式上架前需改用专用发布密钥。目前 v1.1.1 已安装到小米 12；小米 13 Pro 尚待实机复验。
+v2.0 按初始焦距切换到对应物理镜头：变焦只改变 zoom ratio，物理镜头由逻辑相机内部的 HAL 选择，拖动变焦不再重建会话。小米 13 Pro 实测 0.6× 走 14mm 超广角、1×/2× 走主摄、2.9× 起切到 75mm 长焦。长焦的物理 id 直开会短暂出流后报错，因此应用始终打开物理成员最多的逻辑相机。
+
+正式包使用 Release 构建、关闭调试标志，并沿用现有调试签名以便覆盖安装、保留原有设置；正式上架前需改用专用发布密钥。
 
 ## 功能
 
@@ -28,24 +30,24 @@ v1.1.1 修正了取景与成片的锐度：此前只对色调映射、降噪、�
 
 小米 12（2201123C，Android 15）已验证 1080p/30fps 的长时间回溯裁剪、音画时间轴、音量键流程、前置普通成片与镜像成片、后置 4K/30fps H.264 与 H.265 短录，以及小米相册入口。30 秒回溯在约 5 分 25 秒预拍摄后继续正式录制约 10 秒，最终 MP4 长 41.45 秒；私有缓存保持约 33 个短片段、约 41 MB。前置镜像成片已对照普通成片检查播放方向与左右关系。横屏布局、预拍摄秒数、0.6× 取景、左右滑动方向、15× 预览和 15× MP4 成片也已实机检查。
 
-HDR 在这台小米 12 的当前相机接口下没有报告可用组合，因此不会出现开关；该机也没有列出安全的 60fps 档位。其他型号的 HDR、4K、60fps、物理镜头切换、来电静音恢复与不同自拍杆遥控器仍需对应真机验证。可用功能取决于设备提供的 Camera2 和硬件编码能力；尚不能声称已覆盖所有小米 12～18 或所有 2020 年后的 Android 手机。
+HDR 在小米 12 的公开后置接口下没有报告可用组合；改用辅助镜头 id=4 后，1080p/30fps 报告 `hdr=true`，但该结论只对那颗镜头成立，换镜头仍需重新判定。该机也没有列出安全的 60fps 档位。其他型号的 HDR、4K、60fps、物理镜头切换、来电静音恢复与不同自拍杆遥控器仍需对应真机验证。可用功能取决于设备提供的 Camera2 和硬件编码能力；尚不能声称已覆盖所有小米 12～18 或所有 2020 年后的 Android 手机。
 
 小米 13 Pro（2210132C）的公开 Camera2 普通录制配置报告 1080p/30fps、2K/30fps 和 4K/30fps 可用；三档 60fps 的最短帧间隔均约 33ms，且普通录制的自动曝光帧率范围不含 60fps，因此当前版本隐藏 60fps。该机的受限高速录制接口报告至少 120fps，不能直接替代本应用的普通 60fps 回溯录制。
 
 ## 项目结构
 
 ```
-RetroCamera/
+RetroCamera_App/
 ├─ app/                         应用模块（纯 Java，无第三方依赖，无 XML 布局）
 │  ├─ build.gradle              构建与签名配置
 │  ├─ signing/                  签名配置：key.properties.example 入库，真实密钥与 key.properties 不入库
 │  └─ src/main/
 │     ├─ AndroidManifest.xml
-│     ├─ java/com/retrocamera/app/   16 个类，全部业务与界面代码
+│     ├─ java/com/retrocamera/app/   18 个类，全部业务与界面代码
 │     └─ res/drawable/               应用图标与按钮矢量图
 ├─ assets/retrocamera-logo.svg  应用图标的独立矢量稿
 ├─ docs/
-│  ├─ requirements/             需求与验收用例（V1 / V1_1 / V1_2）
+│  ├─ requirements/             需求与验收用例（V1 / V1_1 / V1_2 / V2）
 │  ├─ device-tests/             真机回归记录
 │  ├─ reference/                交互参考单页（camera-ui-reference.html + html-check.js）
 │  └─ screenshots/              版本留档截图
