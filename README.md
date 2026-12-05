@@ -37,26 +37,36 @@ HDR 在小米 12 的公开后置接口下没有报告可用组合；改用辅助
 ## 项目结构
 
 ```
-RetroCamera_App/
-├─ project/                     Gradle 工程根，构建命令都在这里执行
-│  ├─ app/                      应用模块（纯 Java，无第三方依赖，无 XML 布局）
-│  │  ├─ build.gradle           构建与签名配置
-│  │  ├─ signing/               签名配置：key.properties.example 入库，真实密钥与 key.properties 不入库
-│  │  └─ src/main/
-│  │     ├─ AndroidManifest.xml
-│  │     ├─ java/com/retrocamera/app/   18 个类，全部业务与界面代码
-│  │     └─ res/drawable/       应用图标与按钮矢量图
-│  ├─ scripts/build-release.ps1 一键构建 → 校验签名 → 打包 → 生成哈希
-│  └─ build.gradle / settings.gradle / gradle.properties / gradlew
+仓库本身是 `source/` 这个目录 —— 它同时是 Git 仓库根和 Gradle 工程根，构建命令都在这里执行。
+
+```
+source/                         Git 仓库根 + Gradle 工程根
+├─ app/                         应用模块（纯 Java，无第三方依赖，无 XML 布局）
+│  ├─ build.gradle              构建与签名配置
+│  ├─ signing/                  签名配置：key.properties.example 入库，真实密钥与 key.properties 不入库
+│  └─ src/main/
+│     ├─ AndroidManifest.xml
+│     ├─ java/com/retrocamera/app/   18 个类，全部业务与界面代码
+│     └─ res/drawable/          应用图标与按钮矢量图
 ├─ assets/retrocamera-logo.svg  应用图标的独立矢量稿
 ├─ docs/
 │  ├─ requirements/             需求与验收用例（V1 / V1_1 / V1_2 / V2）
 │  ├─ device-tests/             真机回归记录
 │  ├─ reference/                交互参考单页（camera-ui-reference.html + html-check.js）
 │  └─ screenshots/              版本留档截图
-├─ dist/                        构建产物（不入库）
-├─ _trash/                      待手动清理的临时文件
+├─ scripts/build-release.ps1    一键构建 → 校验签名 → 打包 → 生成哈希
+├─ build.gradle / settings.gradle / gradle.properties / gradlew
 └─ LICENSE                      MIT 许可证
+```
+
+构建产物与临时文件放在仓库之外的同级目录，不进入版本控制：
+
+```
+RetroCamera_App/                工作区根，本身不是 Git 仓库
+├─ source/                      上面那个仓库
+├─ dist/                        构建产物
+└─ _trash/                      待手动清理的临时文件
+```
 ```
 
 ## 开源协议
@@ -86,15 +96,15 @@ git push -u origin main
 
 克隆后首次构建需要三步：
 
-1. 复制 `project/app/signing/key.properties.example` 为 `project/app/signing/key.properties`，填入密钥路径与口令；把密钥文件放到 `project/app/signing/` 下
-2. 写 `project/local.properties` 指定 `sdk.dir`，或设置环境变量 `ANDROID_HOME`
-3. 进入 `project\` 后执行 `.\scripts\build-release.ps1`（加 `-Install` 可顺带覆盖安装到已连接设备）
+1. 复制 `app/signing/key.properties.example` 为 `app/signing/key.properties`，填入密钥路径与口令；把密钥文件放到 `app/signing/` 下
+2. 写 `local.properties` 指定 `sdk.dir`，或设置环境变量 `ANDROID_HOME`
+3. 在仓库根执行 `.\scripts\build-release.ps1`（加 `-Install` 可顺带覆盖安装到已连接设备）
 
 ## 构建
 
 需要 Java 17、Android SDK 34 和 Android Gradle Plugin 8.2.0。
 
-**签名密钥位置是硬约束**：本项目从 v1.0 起一直用同一把 debug 密钥签名（证书 SHA-256 `3d825b12…083243cb`），手机上的安装包也是这把钥匙。换一把密钥构建出来的包无法覆盖安装，会报 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`。密钥与口令放在 `project/app/signing/` 下，由该目录的 `key.properties` 指向：
+**签名密钥位置是硬约束**：本项目从 v1.0 起一直用同一把 debug 密钥签名（证书 SHA-256 `3d825b12…083243cb`），手机上的安装包也是这把钥匙。换一把密钥构建出来的包无法覆盖安装，会报 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`。密钥与口令放在 `app/signing/` 下，由该目录的 `key.properties` 指向：
 
 ```properties
 storeFile=app/signing/retro-camera-debug.keystore
@@ -106,23 +116,21 @@ keyPassword=android
 `key.properties` 与 `.keystore` 本身不入库（见 `.gitignore`），仓库里只保留 `key.properties.example`。首次构建时复制模板并填好路径（`storeFile` 是相对 Gradle 工程根 `project/` 的路径，目录搬迁后无需修改）：
 
 ```powershell
-Copy-Item project\app\signing\key.properties.example project\app\signing\key.properties
+Copy-Item app\signing\key.properties.example app\signing\key.properties
 ```
 
-一键构建、打包、校验签名并生成哈希，在 `project/` 目录下执行：
+一键构建、打包、校验签名并生成哈希（在仓库根执行）：
 
 ```powershell
-cd project
 .\scripts\build-release.ps1
 ```
 
-该脚本会执行 `:app:assembleRelease`、核对 APK 证书指纹、复制到仓库根的 `dist/`、生成 zip 与 `.sha256` sidecar。加 `-Install` 参数可顺带用 adb 覆盖安装。
+该脚本会执行 `:app:assembleRelease`、核对 APK 证书指纹、复制到仓库外的同级 `dist/`、生成 zip 与 `.sha256` sidecar。加 `-Install` 参数可顺带用 adb 覆盖安装。
 
 <details>
 <summary>手动构建命令</summary>
 
 ```powershell
-cd project
 $env:JAVA_HOME='E:\Environment\java\java17'
 & 'C:\Users\CheN\.gradle\wrapper\dists\gradle-8.5-bin\5t9huq95ubn472n8rpzujfbqh\gradle-8.5\bin\gradle.bat' :app:assembleRelease --no-daemon
 & 'E:\Environment\android-sdk\platform-tools\adb.exe' install -r .\app\build\outputs\apk\release\app-release.apk
