@@ -14,10 +14,11 @@ captures/
 .cxx/
 
 # 签名密钥与口令：不入库，避免私钥泄露
-app/signing/key.properties
-app/signing/*.keystore
-app/signing/*.jks
-app/signing/*.p12
+# 用 **/ 前缀，这样 Gradle 工程整体移到子目录后规则仍然生效
+**/app/signing/key.properties
+**/app/signing/*.keystore
+**/app/signing/*.jks
+**/app/signing/*.p12
 
 # 构建产物归档目录
 dist/
@@ -26,6 +27,9 @@ dist/
 .workbuddy/
 .chrome-qa/
 .edge-qa/
+
+# 待手动清理的临时文件
+_trash/
 
 # 系统文件
 .DS_Store

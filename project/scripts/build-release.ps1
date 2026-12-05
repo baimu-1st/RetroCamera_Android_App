@@ -24,6 +24,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
+# Build artefacts live one level up, next to docs/ and dist/, so the repo root stays a plain
+# set of top-level folders instead of a checkout mixed with its own outputs.
+$repoRoot = Split-Path -Parent $projectRoot
 Set-Location $projectRoot
 
 function Write-Step([string]$message) { Write-Host "==> $message" -ForegroundColor Cyan }
@@ -130,7 +133,7 @@ $badging = & $aapt dump badging $apk 2>$null
 $versionMatch = ($badging | Select-String "versionName='([^']+)'").Matches
 if ($versionMatch.Count -gt 0) { $versionName = $versionMatch[0].Groups[1].Value }
 
-$distDir = Join-Path $projectRoot 'dist'
+$distDir = Join-Path $repoRoot 'dist'
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 # The dev build type already appends "-dev" to versionName; do not repeat it in the file name.
 $baseName = if ($versionName.EndsWith("-$Variant")) { "RetroCamera-v$versionName" }
