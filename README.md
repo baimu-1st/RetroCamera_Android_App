@@ -2,13 +2,21 @@
 
 RetroCamera 是一款回溯录像相机。开始预拍摄后，应用只循环保留最近 10、15、30 或 60 秒的编码视频；看到精彩瞬间时再按录制，结束后将回溯段和正式录制段保存为一个 MP4。需求与验收用例见 [第一期需求](docs/requirements/REQUIREMENTS_V1.md)、[计时与缓存增补](docs/requirements/REQUIREMENTS_V1_1.md) 和 [v1.1 功能增补](docs/requirements/REQUIREMENTS_V1_2.md)；v2.0 起的规划见 [v2.0 需求](docs/requirements/REQUIREMENTS_V2.md)。
 
-当前正式试用版为 **v1.1.6**（`dist/RetroCamera-v1.1.6-release.apk`），最低 Android 10（API 29），优先在小米设备上验证；设置页底部显示当前安装版本。v2.0 起的镜头切换仍在 dev 通道验证，最新为 `dist/RetroCamera-v2.0.1-dev.apk`，与正式版包名不同（`com.retrocamera.app.dev`），可同时安装。
+代码版本为 **v2.0.1**，最低 Android 10（API 29），优先在小米设备上验证；设置页底部显示当前安装版本。**v1.1.6 为已验证的稳定线**；v2.0 的物理镜头切换与曝光修正仍在 dev 通道确认，dev 包与正式包名不同（`com.retrocamera.app.dev`），可与正式版同时安装、设置互不影响。
 
 v1.1.6 修正了曝光标尺：该机 HAL 把 `CONTROL_AE_EXPOSURE_COMPENSATION` 当作二值开关，补偿恰为 0 时增益会塌到非零值的约三分之一，导致标尺中点最暗。现在非负档位统一 +1 跳过这个坏值，序列保持严格递增，只在原处留一个两档缺口。自定义色调曲线与后 RAW 增益通道在同一设备上已实测无效，不再使用。
 
 v2.0 按初始焦距切换到对应物理镜头：变焦只改变 zoom ratio，物理镜头由逻辑相机内部的 HAL 选择，拖动变焦不再重建会话。小米 13 Pro 实测 0.6× 走 14mm 超广角、1×/2× 走主摄、2.9× 起切到 75mm 长焦。长焦的物理 id 直开会短暂出流后报错，因此应用始终打开物理成员最多的逻辑相机。
 
 正式包使用 Release 构建、关闭调试标志，并沿用现有调试签名以便覆盖安装、保留原有设置；正式上架前需改用专用发布密钥。
+
+## 下载与安装
+
+构建产物见仓库 Release 页面，文件名形如 `RetroCamera-v<版本>-release.apk`，同目录附 `.zip` 与 `.sha256` 校验值。安装前需允许「安装未知来源应用」。
+
+- 正式版包名 `com.retrocamera.app`，覆盖安装保留原有设置。签名密钥固定，换用其他密钥构建的包会报 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`。
+- 开发版包名 `com.retrocamera.app.dev`，应用名带 Dev 后缀、图标为冷色调，可与正式版同时安装，两者数据完全独立，便于一边使用一边调试。
+- 部分小米机型会拦截 `adb install`（`INSTALL_FAILED_USER_RESTRICTED`）。把 APK 推到设备后改用 `pm install` 可绕过。
 
 ## 功能
 
@@ -17,7 +25,7 @@ v2.0 按初始焦距切换到对应物理镜头：变焦只改变 zoom ratio，�
 - 视频按约 1 秒的关键帧片段缓存在应用私有磁盘，只保留回溯窗口及少量剪辑余量；进程异常退出后的旧片段在下次拍摄前清理。成片保存到系统媒体库 `Movies/RetroCamera`。
 - 前后摄、0.6×/1×/2×/3.2× 常用倍率、滑动微调与低矮弧形罗盘、后置补光灯、点击对焦准星、上下滑动曝光补偿标尺、辅助线及可选前置镜像成片。小米 12 实测后置 0.6×～15×；小米 13 Pro 向第三方应用开放约 0.681×～10×，应用将广角端标为 0.6×，10×～15× 以画面裁剪实现，清晰度会随倍率下降。横屏时主按钮在右侧中央，变焦按钮在其左侧纵向排列，其余控件移至对应角落。录制期间允许变焦、调曝光和开关补光灯；前置镜头的补光灯按钮保留但禁用。
 - 应用图标以相机轮廓和回溯箭头组成；独立矢量稿见 `assets/retrocamera-logo.svg`。
-- 曝光滑动先选择目标，再以小幅度逐步调整相机亮度，等待自动曝光稳定或短暂超时后继续下一步，减少快速连续改档造成的闪烁。
+- 曝光滑动直接下发目标补偿值，由相机的自动曝光自行平滑；下调档位时先越过目标一档再落回，因为该机 HAL 不会主动降低已持有的增益——实测同一补偿值从高往低与从低往高到达，ISO 相差约 1 EV，画面观感明显不同。
 - 在设备支持时优先使用取景与录像同步防抖；小米 13 Pro 报告支持此模式。其他设备若仅支持传统视频防抖，预览稳定程度可能不同。实际采用的模式会记录在日志中。
 - 首次打开显示三步使用说明和宠物拍摄时间线示例；横屏将示例与步骤左右排列，正文可滚动，勾选项和开始按钮同排固定。时间线文字会根据列宽缩放。勾选“下次不再显示”后不再自动弹出，仍可从设置页底部重新打开。
 - 深色设置面板与 `docs/reference/camera-ui-reference.html` 一致：竖屏从底部、横屏从右侧展开；设置可保存回溯时长、画质、H.264 或 H.265 MP4、录音、防抖、动态对焦、HDR、前置成片镜像及辅助线。动态对焦默认开启；关闭后仍可点击画面单次对焦。拍摄中仅辅助线可调整。画质列表只显示当前镜头通过公开 Camera2 接口支持的 1080p、2K、4K 及相应帧率；设备没有开放普通 60fps 接口时不显示 60fps。若相机支持但当前编码或 HDR 组合不支持，档位会灰显。不兼容的录制组合失败后回退到标准 1080p/30fps。设置页和选项浮层可以点外围返回，当前选项有选中标记。
@@ -133,7 +141,7 @@ Copy-Item app\signing\key.properties.example app\signing\key.properties
 ```powershell
 $env:JAVA_HOME='E:\Environment\java\java17'
 & 'C:\Users\CheN\.gradle\wrapper\dists\gradle-8.5-bin\5t9huq95ubn472n8rpzujfbqh\gradle-8.5\bin\gradle.bat' :app:assembleRelease --no-daemon
-& 'E:\Environment\android-sdk\platform-tools\adb.exe' install -r .\app\build\outputs\apk\release\app-release.apk
+& 'E:\Environment\android-sdk\android-sdk-34\platform-tools\adb.exe' install -r .\app\build\outputs\apk\release\app-release.apk
 ```
 
 </details>
@@ -146,7 +154,7 @@ $env:JAVA_HOME='E:\Environment\java\java17'
 排查日志：
 
 ```powershell
-& 'E:\Environment\android-sdk\platform-tools\adb.exe' logcat -v time -s RetroCamera:I '*:S'
+& 'E:\Environment\android-sdk\android-sdk-34\platform-tools\adb.exe' logcat -v time -s RetroCamera:I '*:S'
 ```
 
 日志记录相机、编码器、缓存裁剪、时间戳、合成与保存等状态，不记录画面或声音内容。实机反馈请附型号、系统版本、画质/回溯设置、复现步骤及相关日志。
